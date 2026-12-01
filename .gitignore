@@ -6,3 +6,4 @@ test/native/sim
 __pycache__/
 test/native/mux_test
 test/native/bambu_test
+.scratch/

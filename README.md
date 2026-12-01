@@ -40,8 +40,8 @@ Host support:
   [ifs-n-channels](https://github.com/DIEHARDave/kiln-os/tree/ifs-n-channels)
   branch reads `channel_count`.
 - **Z-Mod**: set `color_limit` in `[zmod_ifs]` to the channel count.
-- **Other Klipper printers**: any IFS driver that accepts more than four
-  channels, over the USB port.
+- **Other Klipper printers**: Kiln OS's IFS module over the USB port; see
+  [klipper/README.md](klipper/README.md) (AFC works on top of it).
 
 ## Build
 
@@ -66,6 +66,15 @@ make test                                  # the core against simulated units
 make sim && ./e2e.sh /path/to/KILN_IFSJacker/emulator   # end to end with fake_ifs.py
 ```
 
+Mainline Klipper with `klipper/ifs.py` against the simulator (needs a
+Klipper checkout with a linux-process `out/klipper.dict` and a Python with
+Klipper's requirements):
+
+```sh
+cd test/klipper
+python3 test_hub_klipper.py --klipper ~/klipper --python ~/klippy-env/bin/python \n    --ifs-py ../../klipper/ifs.py --harness /path/to/KILN_IFSJacker/emulator/klipper_test
+```
+
 ## Credits
 
 The idea of several IFS units behind one splitter comes from
@@ -75,4 +84,5 @@ and observed behavior; it contains no IFS Jacker code.
 
 ## License
 
-MIT
+MIT, except `klipper/ifs.py` (from Kiln OS), which is GPLv3; see
+`klipper/LICENSE`.
