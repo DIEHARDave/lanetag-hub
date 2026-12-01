@@ -266,23 +266,23 @@
 </g>
 <g id="box-cable" fill="none" stroke-linecap="round"><path d="M81.95 210.88C107.95 210.88 76 296 98 296" stroke="#1b2632" stroke-width="10"/><path d="M81.95 210.88C107.95 210.88 76 296 98 296" stroke="#2f7fdc" stroke-width="5"/></g>
 <rect x="94" y="284" width="16" height="24" rx="3" fill="#3a4e63" stroke="#1b2632" stroke-width="3"/>
-<g id="usb-cable" fill="none" stroke-linecap="round"><path d="M45.47 237.8C45.47 251.8 49.47 304 49.47 318" stroke="#1b2632" stroke-width="10"/><path d="M45.47 237.8C45.47 251.8 49.47 304 49.47 318" stroke="#c8d0d8" stroke-width="5"/></g>
-<g id="usb-plug" transform="rotate(0 49.47 318) translate(49.47 318) scale(0.6) translate(-49.47 -318)">
-<rect x="40.47" y="304" width="18" height="16" rx="5" fill="#243241" stroke="#1b2632" stroke-width="3"/>
-<rect x="24.47" y="314" width="50" height="62" rx="10" fill="#243241" stroke="#1b2632" stroke-width="3"/>
+<g id="usb-cable" fill="none" stroke-linecap="round"><path d="M45.47 237.8C49.47 271.8 79.47 266 31.47 318" stroke="#1b2632" stroke-width="10"/><path d="M45.47 237.8C49.47 271.8 79.47 266 31.47 318" stroke="#c8d0d8" stroke-width="5"/></g>
+<g id="usb-plug" transform="rotate(14 31.47 318) translate(31.47 318) scale(0.6) translate(-31.47 -318)">
+<rect x="22.47" y="304" width="18" height="16" rx="5" fill="#243241" stroke="#1b2632" stroke-width="3"/>
+<rect x="6.47" y="314" width="50" height="62" rx="10" fill="#243241" stroke="#1b2632" stroke-width="3"/>
 <g id="usb-symbol" fill="none" stroke="#c8d0d8" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round">
-<path d="M49.47 360V330"/>
-<path d="M49.47 353L38.47 344V338"/>
-<path d="M49.47 348L60.47 340V335"/>
+<path d="M31.47 360V330"/>
+<path d="M31.47 353L20.47 344V338"/>
+<path d="M31.47 348L42.47 340V335"/>
 </g>
-<path d="M44.47 332L49.47 324L54.47 332Z" fill="#c8d0d8"/>
-<circle cx="38.47" cy="337" r="3.4" fill="#c8d0d8"/>
-<rect x="57.07" y="331.6" width="6.8" height="6.8" fill="#c8d0d8"/>
-<circle cx="49.47" cy="362" r="3.6" fill="#c8d0d8"/>
-<rect x="29.47" y="373" width="40" height="46" rx="3" fill="#c8d0d8" stroke="#1b2632" stroke-width="3"/>
-<rect x="36.47" y="381" width="9" height="7" rx="1" fill="#1b2632"/>
-<rect x="53.47" y="381" width="9" height="7" rx="1" fill="#1b2632"/>
-<rect x="34.47" y="395" width="30" height="16" rx="2" fill="#ffffff" stroke="#1b2632" stroke-width="2"/>
+<path d="M26.47 332L31.47 324L36.47 332Z" fill="#c8d0d8"/>
+<circle cx="20.47" cy="337" r="3.4" fill="#c8d0d8"/>
+<rect x="39.07" y="331.6" width="6.8" height="6.8" fill="#c8d0d8"/>
+<circle cx="31.47" cy="362" r="3.6" fill="#c8d0d8"/>
+<rect x="11.47" y="373" width="40" height="46" rx="3" fill="#c8d0d8" stroke="#1b2632" stroke-width="3"/>
+<rect x="18.47" y="381" width="9" height="7" rx="1" fill="#1b2632"/>
+<rect x="35.47" y="381" width="9" height="7" rx="1" fill="#1b2632"/>
+<rect x="16.47" y="395" width="30" height="16" rx="2" fill="#ffffff" stroke="#1b2632" stroke-width="2"/>
 </g>
 <g transform="translate(-58 -110)">
 <g id="esp32" transform="rotate(5 108 296)">

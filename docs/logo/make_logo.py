@@ -251,10 +251,14 @@ def usb_down():
     hangs below the box: the link to the Klipper host."""
     cx, cy = ESP_AT
     port = rot(cx, cy + ESP_H / 2, cx, cy, ESP_DEG)
-    end = (port[0] + 4, USB_END_Y)
-    d = "M%s %sC%s %s %s %s %s %s" % (f(port[0]), f(port[1]), f(port[0]), f(port[1] + 14),
-                                      f(end[0]), f(end[1] - 14), f(end[0]), f(end[1]))
-    return cable("usb-cable", d) + "\n" + usb_plug(end[0], end[1], 0, 0.6)
+    # a loose S: out of the port, swing right, back left into the plug,
+    # which hangs a little tilted along the cable
+    end = (port[0] - 14, USB_END_Y)
+    tilt = 14
+    d = "M%s %sC%s %s %s %s %s %s" % (
+        f(port[0]), f(port[1]), f(port[0] + 4), f(port[1] + 34),
+        f(end[0] + 48), f(end[1] - 52), f(end[0]), f(end[1]))
+    return cable("usb-cable", d) + "\n" + usb_plug(end[0], end[1], tilt, 0.6)
 
 
 def box_link():
