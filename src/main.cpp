@@ -6,6 +6,7 @@
 
 #include "board.h"
 #include "mux.h"
+#include "units.h"
 #include "version.h"
 
 namespace {
@@ -93,8 +94,36 @@ private:
 };
 
 const int enPins[MAX_UNITS] = IFS_EN_PINS;
-Rs485Bus bus(ifsPort, enPins, IFS_UNITS);
-Mux mux_(bus, IFS_UNITS);
+constexpr UnitType unitTypes[MAX_UNITS] = UNIT_TYPES;
+
+// IFS units among the first `n` (recursive: the ESP32 toolchain is C++11).
+constexpr int countIfs(int n = UNITS) {
+    return n == 0 ? 0 : countIfs(n - 1) + (unitTypes[n - 1] == UNIT_IFS);
+}
+static_assert(UNITS >= 1 && UNITS <= MAX_UNITS, "UNITS must be 1-4");
+static_assert(countIfs() == UNITS,
+              "BMCU unit types are not implemented yet (docs/bmcu.md)");
+
+Rs485Bus ifsBus(ifsPort, enPins, countIfs());
+IfsUnit* ifsUnits[MAX_UNITS] = {};
+MixedBus bus;
+Mux mux_(bus, UNITS);
+
+// Unit drivers in channel order; IFS units take the IFS bus slots in turn.
+void setupUnits() {
+    int ifsIndex = 0;
+    for (int u = 0; u < UNITS; u++) {
+        switch (unitTypes[u]) {
+        case UNIT_IFS:
+            ifsUnits[u] = new IfsUnit(ifsBus, ifsIndex++);
+            bus.set(u, ifsUnits[u]);
+            break;
+        case UNIT_BMCU_BAMBU:
+        case UNIT_BMCU_KLIPPER:
+            break;              // refused at build time until implemented
+        }
+    }
+}
 
 // Host input: a command ends at '\n' or, like the IFS's own idle-line
 // receive, after a pause in the byte stream.
@@ -134,7 +163,8 @@ void setup() {
 #endif
     Serial.begin(IFS_BAUD);
     beginPort(ifsPort, IFS_TX, IFS_RX);
-    bus.begin();
+    ifsBus.begin();
+    setupUnits();
 #if HOST_LINK != HOST_LINK_USB
     beginPort(hostPort, HOST_TX, HOST_RX);
 #endif

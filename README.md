@@ -1,6 +1,6 @@
 # LaneTag Hub
 
-One board for Flashforge accessories on any Klipper printer. Runs on
+One board for filament accessories on any Klipper printer. Runs on
 RP2040, RP2350 and ESP32 boards.
 
 - **IFS** (now): two to four IFS units on one link, seen by the printer as
@@ -9,6 +9,10 @@ RP2040, RP2350 and ESP32 boards.
   `M10`-`M22` commands, so printers without a VDS port (AD5X) can use it.
   Waits on the VDS socket pinout and signal level; see
   [ff-vds](https://github.com/DIEHARDave/ff-vds) for the protocol side.
+- **BMCU** (planned): BMCU units as extra channels next to the IFS units,
+  first on their stock Bambu-bus firmware, later on BMCU-Klipper firmware.
+  Unit types `UNIT_IFS`, `UNIT_BMCU_BAMBU`, `UNIT_BMCU_KLIPPER`; see
+  [docs/bmcu.md](docs/bmcu.md).
 
 > **Status: early development.** The multiplexer core passes its native
 > tests and runs end to end against simulated IFS units. It has **not**
@@ -47,8 +51,8 @@ Host support:
 pio run -e rp2040-zero -t upload     # or xiao-rp2350, esp32-c3, esp32-s3
 ```
 
-Settings are build flags for now (see `src/board.h`): `IFS_UNITS` (1-4,
-default 2), `HOST_LINK`, pins.
+Settings are build flags for now (see `src/board.h`): `UNITS` (1-4,
+default 2), `UNIT_TYPES`, `HOST_LINK`, pins.
 
 Wiring and parts: [docs/wiring.md](docs/wiring.md).
 

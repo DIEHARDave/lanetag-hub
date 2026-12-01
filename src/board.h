@@ -68,8 +68,17 @@
 #ifndef HOST_LINK
 #define HOST_LINK HOST_LINK_USB
 #endif
-#ifndef IFS_UNITS
-#define IFS_UNITS 2             // units wired, 1-4 (channel_count = 4 x this)
+#ifndef UNITS
+#ifdef IFS_UNITS                // the 0.1 name
+#define UNITS IFS_UNITS
+#else
+#define UNITS 2                 // units wired, 1-4 (channel_count = 4 x this)
+#endif
+#endif
+#ifndef UNIT_TYPES
+// Type of unit 0, 1, ... in channel order (src/units.h). IFS units take
+// IFS_EN_PINS in the order they appear here.
+#define UNIT_TYPES {UNIT_IFS, UNIT_IFS, UNIT_IFS, UNIT_IFS}
 #endif
 #ifndef IFS_BAUD
 #define IFS_BAUD 115200         // IFS link: 115200 8N1
