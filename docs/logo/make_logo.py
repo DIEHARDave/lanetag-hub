@@ -42,7 +42,7 @@ SPOOLS = [(BLUE, "#1f5ca8"), ("#f5b301", "#c28a00"),
 SP_FACE_L, SP_FACE_R, SP_BACK_R, SP_MID = 100, 324, 404, 197
 SCALE = 0.54            # each spool, of LaneTag's
 STEP = 46               # spool to spool, px
-RISE = 6                # each spool further back sits this much higher
+RISE = 0                # each spool further back sits this much higher (0: level row)
 FRONT_MID = 196         # mid height of the front spool
 
 # The box (canvas px)
@@ -53,8 +53,9 @@ LIP_TOP, LIP_BOT = 238, 348     # front lip with the lane modules
 # LaneTag's ESP32 board (LaneTag make_logo.py ESP_C...): centre, angle,
 # size; and where it goes here
 ESP_C, ESP_DEG, ESP_H = (108, 296), 5, 104
-ESP_AT = (50, 222)
-PLUG_Y = 318            # USB plug into the box's left side
+ESP_AT = (50, 186)
+LINK_Y = 296            # board-to-box cable enters the box here
+USB_END_Y = 318         # top of the USB plug hanging below the board
 
 
 def f(v):
@@ -239,28 +240,42 @@ def usb_plug(ax, ay, deg, scale):
     return "\n".join(o)
 
 
-def usb_link():
-    """Cable from the board's USB port (bottom edge) to a plug in the
-    box's left side."""
+def cable(path_id, d, color=GREY):
+    return ('<g id="%s" fill="none" stroke-linecap="round">'
+            '<path d="%s" stroke="%s" stroke-width="10"/><path d="%s" stroke="%s" stroke-width="5"/></g>'
+            % (path_id, d, INK, d, color))
+
+
+def usb_down():
+    """USB cable from the board's port (bottom edge) down to a plug that
+    hangs below the box: the link to the Klipper host."""
     cx, cy = ESP_AT
     port = rot(cx, cy + ESP_H / 2, cx, cy, ESP_DEG)
-    scale = 0.6
-    length = (62 - 4 - 3 + 46) * scale      # cable end to the shell's tip
-    end = (BOX_L + 6 - length, PLUG_Y)      # tip a little inside the box
-    d = "M%s %sC%s %s %s %s %s %s" % (f(port[0]), f(port[1]), f(port[0]), f(port[1] + 30),
-                                      f(end[0] - 26), f(end[1]), f(end[0]), f(end[1]))
-    cable = ('<g id="usb-cable" fill="none" stroke-linecap="round">'
-             '<path d="%s" stroke="%s" stroke-width="10"/><path d="%s" stroke="%s" stroke-width="5"/></g>'
-             % (d, INK, d, GREY))
-    return cable + "\n" + usb_plug(end[0], end[1], -90, scale)
+    end = (port[0] + 4, USB_END_Y)
+    d = "M%s %sC%s %s %s %s %s %s" % (f(port[0]), f(port[1]), f(port[0]), f(port[1] + 14),
+                                      f(end[0]), f(end[1] - 14), f(end[0]), f(end[1]))
+    return cable("usb-cable", d) + "\n" + usb_plug(end[0], end[1], 0, 0.6)
+
+
+def box_link():
+    """Cable from the board's right edge into a connector on the box's
+    left side: the link to the IFS units."""
+    cx, cy = ESP_AT
+    start = rot(cx + 34, cy + 22, cx, cy, ESP_DEG)
+    end = (BOX_L - 8, LINK_Y)
+    d = "M%s %sC%s %s %s %s %s %s" % (f(start[0]), f(start[1]), f(start[0] + 26), f(start[1]),
+                                      f(end[0] - 22), f(end[1]), f(end[0]), f(end[1]))
+    plug = ('<rect x="%s" y="%s" width="16" height="24" rx="3" fill="%s" stroke="%s" stroke-width="3"/>'
+            % (f(BOX_L - 12), f(LINK_Y - 12), SLATE, INK))
+    return cable("box-cable", d, BLUE) + "\n" + plug
 
 
 # ---- output -----------------------------------------------------------------
 
 def unit(src_svg):
-    """Board, cable, box and spools (left half of the lockup)."""
-    return "\n".join(['<g id="hub-unit">', usb_link(), box_back(), spools(src_svg),
-                      box_front(), esp32(src_svg), "</g>"])
+    """Board, cables, box and spools (left half of the lockup)."""
+    return "\n".join(['<g id="hub-unit">', box_back(), spools(src_svg), box_front(),
+                      box_link(), usb_down(), esp32(src_svg), "</g>"])
 
 
 def lockup(src_svg, lane_color):
