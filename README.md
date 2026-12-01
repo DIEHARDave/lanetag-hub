@@ -1,4 +1,9 @@
-# LaneTag Hub
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/logo/lanetag-hub-logo-dark.svg">
+  <img alt="LaneTag Hub" src="docs/logo/lanetag-hub-logo.svg" width="540">
+</picture>
+
+# LaneTag Hub (lanetag-hub)
 
 One board for filament accessories on any Klipper printer. Runs on
 RP2040, RP2350 and ESP32 boards.
