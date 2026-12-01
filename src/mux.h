@@ -1,0 +1,73 @@
+// The multiplexer core: turns one host link into two to four Flashforge
+// IFS units that the host sees as one IFS with 4 x n channels.
+//
+// Platform independent (std::string only, no Arduino) so the native tests
+// and the pty simulator run the same code as the boards. The wire behavior
+// is described in docs/protocol.md.
+#pragma once
+
+#include <cstdint>
+#include <string>
+
+constexpr int UNIT_CHANNELS = 4;    // channels on one IFS unit
+constexpr int MAX_UNITS = 4;        // up to 16 channels
+
+// The link to the IFS units. One call = one command to one unit and the
+// whole reply it sends back.
+class UnitBus {
+public:
+    virtual ~UnitBus() {}
+    // Sends `cmd` (no line terminator) to unit `unit` (0-based) and
+    // returns true with its reply in `reply` (terminators stripped at the
+    // end, inner "\r\n" kept), or false if the unit said nothing in time.
+    virtual bool transact(int unit, const std::string& cmd,
+                          std::string& reply) = 0;
+};
+
+class Mux {
+public:
+    Mux(UnitBus& bus, int units);
+
+    // One command line from the host (with or without "\r\n"). Returns the
+    // reply without a terminator, or "" for no reply (as an IFS ignores an
+    // unknown command).
+    std::string handle(const std::string& line);
+
+    int units() const { return units_; }
+    int channelCount() const { return units_ * UNIT_CHANNELS; }
+    int activeUnit() const { return active_; }
+    // Bit u set = unit u answered its last command.
+    uint32_t presentMask() const { return present_; }
+
+private:
+    struct Status {             // one unit's F13 reply
+        int state = -1, silk = 0, chan = 0, insert = 0, stall = 0;
+        std::string gconfFeed = "00000000", gconfSwitch = "00000000";
+    };
+
+    bool send(int unit, const std::string& cmd, std::string& reply);
+    std::string status();
+    std::string insertMask();
+    std::string broadcast(const std::string& cmd);
+    std::string routeChannel(int num, const std::string& line, int chan);
+    static bool parseStatus(const std::string& reply, Status& st);
+    static int shiftState(int state, int unit);
+
+    UnitBus& bus_;
+    int units_;
+    int active_ = 0;            // unit of the channel used last
+    uint32_t present_ = 0;
+};
+
+// Helpers, public for the tests.
+namespace mux {
+// Command letter ('F', 'Z' or 0) and number (-1 if none) of a line.
+char command(const std::string& line, int& number);
+// Value of single-letter parameter `p` after the command word; false if
+// absent or not a whole number.
+bool param(const std::string& line, char p, long& value);
+// The line with the digits of parameter `p` replaced by `value`.
+std::string setParam(const std::string& line, char p, long value);
+// A unit's reply with "channel <local>" / "chan <local>" made global.
+std::string globalizeReply(const std::string& reply, int local, int global);
+}  // namespace mux

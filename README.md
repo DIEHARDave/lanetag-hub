@@ -1,0 +1,74 @@
+# LaneTag Hub
+
+One board for Flashforge accessories on any Klipper printer. Runs on
+RP2040, RP2350 and ESP32 boards.
+
+- **IFS** (now): two to four IFS units on one link, seen by the printer as
+  one IFS with 8, 12 or 16 channels.
+- **VDS dryer** (planned): the dryer on the same board, routed by its
+  `M10`-`M22` commands, so printers without a VDS port (AD5X) can use it.
+  Waits on the VDS socket pinout and signal level; see
+  [ff-vds](https://github.com/DIEHARDave/ff-vds) for the protocol side.
+
+> **Status: early development.** The multiplexer core passes its native
+> tests and runs end to end against simulated IFS units. It has **not**
+> been run on a board with real IFS units yet.
+
+Part of the LaneTag family:
+[LaneTag](https://github.com/DIEHARDave/LaneTag) (Wi-Fi NFC reader),
+[lanetag-nfc](https://github.com/DIEHARDave/lanetag-nfc) (USB NFC),
+[lanetag-usb-bridge](https://github.com/DIEHARDave/lanetag-usb-bridge).
+
+## How it works
+
+Each IFS unit gets its own RS-485 transceiver; all of them share one UART
+on the board, and the firmware picks the unit it talks to with each
+transceiver's enable pin. The printer side is the board's USB port (any
+Klipper host) or, on an AD5X, the printer's own IFS port.
+
+To the host it is one IFS: channel 6 is unit 2's channel 2, `F13` reports
+the merged status plus `channel_count: 8`, and `Z2` identifies the board.
+See [docs/protocol.md](docs/protocol.md).
+
+Host support:
+
+- **Kiln OS**: `[ifs] channels: auto` in the
+  [ifs-n-channels](https://github.com/DIEHARDave/kiln-os/tree/ifs-n-channels)
+  branch reads `channel_count`.
+- **Z-Mod**: set `color_limit` in `[zmod_ifs]` to the channel count.
+- **Other Klipper printers**: any IFS driver that accepts more than four
+  channels, over the USB port.
+
+## Build
+
+[PlatformIO](https://platformio.org/):
+
+```sh
+pio run -e rp2040-zero -t upload     # or xiao-rp2350, esp32-c3, esp32-s3
+```
+
+Settings are build flags for now (see `src/board.h`): `IFS_UNITS` (1-4,
+default 2), `HOST_LINK`, pins.
+
+Wiring and parts: [docs/wiring.md](docs/wiring.md).
+
+## Tests
+
+Linux or WSL, g++:
+
+```sh
+cd test/native
+make test                                  # the core against simulated units
+make sim && ./e2e.sh /path/to/KILN_IFSJacker/emulator   # end to end with fake_ifs.py
+```
+
+## Credits
+
+The idea of several IFS units behind one splitter comes from
+[IFS Jacker](https://github.com/ninjamida/ifs-jacker) by ninjamida.
+lanetag-hub is a separate implementation written from the IFS protocol
+and observed behavior; it contains no IFS Jacker code.
+
+## License
+
+MIT
