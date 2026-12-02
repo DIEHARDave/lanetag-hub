@@ -1,9 +1,8 @@
 #!/bin/sh
-# End to end: two simulated IFS units (fake_ifs.py from KILN_IFSJacker's
-# emulator) behind the sim, driven like a host would.
-# Usage: ./e2e.sh /path/to/KILN_IFSJacker/emulator
+# End to end: two simulated IFS units (fake_ifs.py) behind the sim, driven
+# like a host would. Usage: make sim && ./e2e.sh
 set -e
-EMU=${1:?path to KILN_IFSJacker/emulator}
+EMU=$(cd "$(dirname "$0")" && pwd)
 D=$(mktemp -d)
 python3 "$EMU/fake_ifs.py" --link $D/ifs0 >/dev/null 2>&1 & P0=$!
 python3 "$EMU/fake_ifs.py" --link $D/ifs1 >/dev/null 2>&1 & P1=$!

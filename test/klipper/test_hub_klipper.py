@@ -5,12 +5,8 @@ hub simulator (test/native/sim), which drives two simulated IFS units
 (fake_ifs.py). Checks that a Klipper printer with no Flashforge firmware
 sees one 8-channel IFS and that commands land on the right unit.
 
-Uses the Klipper test harness of KILN_IFSJacker (emulator/klipper_test):
-it is imported at run time, not copied.
-
-    python3 test_hub_klipper.py --klipper ~/kiln-klipper \\
-        --ifs-py /path/to/ifs.py \\
-        --harness /path/to/KILN_IFSJacker/emulator/klipper_test
+    python3 test_hub_klipper.py --klipper ~/klipper \\
+        --python ~/klippy-env/bin/python --ifs-py ../../klipper/ifs.py
 
 ifs.py must be the multi-channel version (kiln-os branch ifs-n-channels).
 Linux / WSL only.
@@ -25,12 +21,13 @@ import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SIM = os.path.join(HERE, "..", "native", "sim")
+FAKE_IFS = os.path.join(HERE, "..", "native", "fake_ifs.py")
 
 
 class Hub:
     """Two fake_ifs.py units behind the hub simulator, host link at LINK."""
 
-    def __init__(self, h, fake_ifs, speed):
+    def __init__(self, h, speed):
         self.h = h
         self.procs = []
         self.logs = []
@@ -42,7 +39,7 @@ class Hub:
             if os.path.lexists(link):
                 os.unlink(link)
             self.procs.append(subprocess.Popen(
-                [sys.executable, "-u", fake_ifs, "--link", link,
+                [sys.executable, "-u", FAKE_IFS, "--link", link,
                  "--speed", str(speed), "--log", log],
                 stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT))
             units.append(link)
@@ -86,7 +83,7 @@ class Hub:
 def run(args, h):
     check, wait_for = h.check, h.wait_for
     print("\n== plain Klipper + ifs.py + LaneTag Hub: 2 IFS units ==")
-    hub = Hub(h, args.fake_ifs, args.speed)
+    hub = Hub(h, args.speed)
     k = h.Klippy(args, "")
     api = k.api
     try:
@@ -172,31 +169,23 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--klipper", required=True)
     ap.add_argument("--ifs-py", required=True, help="multi-channel ifs.py")
-    ap.add_argument("--harness", required=True,
-                    help="KILN_IFSJacker/emulator/klipper_test")
     ap.add_argument("--python", default=sys.executable,
                     help="Python with Klipper's requirements")
     ap.add_argument("--speed", type=float, default=20.)
     args = ap.parse_args()
-    harness = os.path.abspath(os.path.expanduser(args.harness))
-    args.fake_ifs = os.path.join(os.path.dirname(harness), "fake_ifs.py")
     if not os.path.exists(SIM):
         sys.exit("build the simulator first: make -C ../native sim")
-    sys.path.insert(0, harness)
-    import test_kiln_jacker as h
+    import harness as h
 
     extras = os.path.join(os.path.expanduser(args.klipper), "klippy",
                           "extras")
     links = {"ifs.py": os.path.abspath(os.path.expanduser(args.ifs_py)),
-             "kiln_test_probe.py": os.path.join(harness,
-                                                "kiln_test_probe.py")}
+             "hub_test_probe.py": os.path.join(HERE, "hub_test_probe.py")}
     for name, target in links.items():
         path = os.path.join(extras, name)
         if os.path.lexists(path):
             os.unlink(path)
         os.symlink(target, path)
-    # The harness's probe asks for its plugin's objects too; absent ones
-    # just read None.
     shutil.rmtree(h.WORK, ignore_errors=True)
     os.makedirs(os.path.join(h.WORK, "gcodes"))
     open(os.path.join(h.WORK, "variables.cfg"), "w").close()

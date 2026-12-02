@@ -1,7 +1,7 @@
 // The multiplexer core on a PC: the host side is a pty, each IFS unit a
 // serial device (a real IFS on a USB-RS485 adapter, or a simulated one).
 //
-//   python3 fake_ifs.py --link /tmp/ifs0 &       (KILN_IFSJacker/emulator)
+//   python3 fake_ifs.py --link /tmp/ifs0 &
 //   python3 fake_ifs.py --link /tmp/ifs1 &
 //   ./sim /tmp/lanetag-hub /tmp/ifs0 /tmp/ifs1
 //

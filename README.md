@@ -68,7 +68,7 @@ Linux or WSL, g++:
 ```sh
 cd test/native
 make test                                  # the core against simulated units
-make sim && ./e2e.sh /path/to/KILN_IFSJacker/emulator   # end to end with fake_ifs.py
+make sim && ./e2e.sh                       # end to end with fake_ifs.py
 ```
 
 Mainline Klipper with `klipper/ifs.py` against the simulator (needs a
@@ -77,7 +77,8 @@ Klipper's requirements):
 
 ```sh
 cd test/klipper
-python3 test_hub_klipper.py --klipper ~/klipper --python ~/klippy-env/bin/python \n    --ifs-py ../../klipper/ifs.py --harness /path/to/KILN_IFSJacker/emulator/klipper_test
+python3 test_hub_klipper.py --klipper ~/klipper --python ~/klippy-env/bin/python \
+    --ifs-py ../../klipper/ifs.py
 ```
 
 ## Credits
