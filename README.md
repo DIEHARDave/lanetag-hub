@@ -10,10 +10,12 @@ RP2040, RP2350 and ESP32 boards.
 
 - **IFS** (now): two to four IFS units on one link, seen by the printer as
   one IFS with 8, 12 or 16 channels.
-- **VDS dryer** (planned): the dryer on the same board, routed by its
-  `M10`-`M22` commands, so printers without a VDS port (AD5X) can use it.
-  Waits on the VDS socket pinout and signal level; see
-  [ff-vds](https://github.com/DIEHARDave/ff-vds) for the protocol side.
+- **VDS dryer** (planned): the dryer on the same board as one more unit on
+  the RS-485 bus, routed by its `M10`-`M22` commands. The VDS link is known
+  now: RS-485, 115200 8N1, three wires (A, B, GND), the same as the IFS.
+  Just one IFS and one VDS on an AD5X? A USB to RS-485 adapter is simpler,
+  see ff-vds's [AD5X: IFS and VDS
+  together](https://github.com/DIEHARDave/ff-vds#ad5x-ifs-and-vds-together).
 - **BMCU** (planned): BMCU units as extra channels next to the IFS units,
   first on their stock Bambu-bus firmware, later on BMCU-Klipper firmware.
   Unit types `UNIT_IFS`, `UNIT_BMCU_BAMBU`, `UNIT_BMCU_KLIPPER`; see
