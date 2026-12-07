@@ -26,9 +26,10 @@ RP2040, RP2350 and ESP32 boards.
 > been run on a board with real IFS units yet.
 
 Part of the LaneTag family:
-[LaneTag](https://github.com/DIEHARDave/LaneTag) (Wi-Fi NFC reader),
-[lanetag-nfc](https://github.com/DIEHARDave/lanetag-nfc) (USB NFC),
-[lanetag-usb-bridge](https://github.com/DIEHARDave/lanetag-usb-bridge).
+[LaneTag Station Wi-Fi](https://github.com/DIEHARDave/LaneTag) (Wi-Fi NFC reader),
+[LaneTag Bridge](https://github.com/DIEHARDave/lanetag-bridge) (USB NFC reader),
+[LaneTag for Klipper](https://github.com/DIEHARDave/lanetag-klipper) (printer plugin),
+LaneTag App (planned).
 
 ## How it works
 
@@ -46,7 +47,11 @@ Host support:
 - **Kiln OS**: `[ifs] channels: auto` in the
   [ifs-n-channels](https://github.com/DIEHARDave/kiln-os/tree/ifs-n-channels)
   branch reads `channel_count`.
-- **Z-Mod**: set `color_limit` in `[zmod_ifs]` to the channel count.
+- **Z-Mod (AD5X)**: requires
+  [zmod_afc_full](https://github.com/DIEHARDave/zmod_afc_full). Z-Mod only
+  talks to the IFS socket (`/dev/ttyS4`); zmod_afc_full's `ifs_port` option
+  points it at the hub's USB port and gives AFC a lane for every channel. See
+  its README, section "LaneTag Hub".
 - **Other Klipper printers**: Kiln OS's IFS module over the USB port; see
   [klipper/README.md](klipper/README.md) (AFC works on top of it).
 

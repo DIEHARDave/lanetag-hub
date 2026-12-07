@@ -41,7 +41,9 @@ swap them.
 ## Printer link
 
 - **USB** (default): the board's USB port to any Klipper host. The host
-  sees a serial port and talks IFS to it.
+  sees a serial port and talks IFS to it. On an AD5X with Z-Mod this needs
+  [zmod_afc_full](https://github.com/DIEHARDave/zmod_afc_full) with
+  `ifs_port` set to the hub's port.
 - **AD5X IFS port** (`-DHOST_LINK=HOST_LINK_RS485`): one more RS-485
   module on the host UART, EN on `HOST_EN`, A/B to the printer's IFS
   socket.
