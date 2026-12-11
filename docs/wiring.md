@@ -38,6 +38,18 @@ comes back, so only one RO drives RX at a time.
 Third-party IFS cables may have A and B swapped: if a unit never answers,
 swap them.
 
+On MAX3485 modules marked `EN VCC RXD TXD GND` (RS485 V2.05), the data
+lines cross (TX to RXD, RX to TXD):
+
+| Module pin | Connects to |
+|---|---|
+| RXD (= DI) | MCU **TX** |
+| TXD (= RO) | MCU **RX** |
+| EN (= DE+RE) | that unit's EN pin |
+| VCC | 3.3 V |
+| GND (next to TXD) | GND |
+| A / B | the IFS data pair |
+
 ## IFS socket
 
 The IFS cable, the AD5X's IFS socket and the Flashforge VDS dryer socket
@@ -59,21 +71,26 @@ Sources: the [IFS Jacker](https://github.com/ninjamida/ifs-jacker) readme
 and the [ff-vds](https://github.com/DIEHARDave/ff-vds) field reports (a VDS
 in an AD5X IFS socket works over RS-485 on three pins: A, B, GND).
 
-Reported layout (not measured yet), latch at the top:
+Layout from a community wiring diagram for a two-IFS RP2040-Zero build
+(not measured by us yet), latch at the top:
 
 ```
       [ Retaining clip / latch ]
     +----------------------------+
-    |   [ Pin 1 ]    [ Pin 2 ]   |  <-- Power (24 V / GND)
+    |   [  GND   ]   [ +24 V  ]  |  <-- Power
     |                            |
-    |   [ Pin 3 ]    [ Pin 4 ]   |  <-- Data (RS-485 A / B)
+    |   [ Data 1 ]   [ Data 2 ]  |  <-- RS-485
     +----------------------------+
 ```
 
-The row next to the latch is power, the other row is data. Which pin of
-the power row is 24 V and which is GND is not known, nor which data pin is
-A. Left and right also swap between the socket and the plug, and between
-the mating face and the wire side.
+| Cable | Data 1 (below GND) | Data 2 (below +24 V) |
+|---|---|---|
+| Flashforge | B | A |
+| Most others | A | B |
+
+The diagram doesn't say whether this is the mating face or the wire side.
+Seen from the other side, left and right swap, which puts **24 V where GND
+is expected**.
 
 **Confirm every pin before wiring**, printer on, nothing plugged in:
 
@@ -107,6 +124,6 @@ Change them in `src/board.h` or with build flags.
 
 ## Open questions
 
-- AD5X IFS socket pin positions (which pin is 24 V, GND, A, B): see
+- AD5X IFS socket pin positions: known from a diagram only, see
   [IFS socket](#ifs-socket), measure before wiring.
 - Whether one AD5X port powers 3 units under load (all motors moving).
