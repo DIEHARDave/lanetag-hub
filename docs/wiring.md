@@ -38,6 +38,37 @@ comes back, so only one RO drives RX at a time.
 Third-party IFS cables may have A and B swapped: if a unit never answers,
 swap them.
 
+## IFS socket
+
+The IFS cable, the AD5X's IFS socket and the Flashforge VDS dryer socket
+use the same connector and signals:
+
+- **Connector:** 4-pin Molex Micro-Fit 3.0. For your own leads, the
+  43020 (plug) and 43025 (receptacle) housings mate with each other.
+- **Signals:** +24 V, GND and the RS-485 pair A/B, 115200 baud 8N1.
+- **+24 V** comes from the printer side and powers the IFS. The hub can
+  take its own 5 V from it through the buck converter. The VDS has its
+  own supply and leaves this pin unused.
+- **24 V and GND positions** are the same across brands, at least
+  Flashforge and Bambu cables (per the IFS Jacker readme). **A/B** is
+  swapped on some third-party cables: cross A and B at the RS-485 module.
+- **Power budget:** one AD5X IFS port powers up to 3 IFS. Use a separate
+  24 V supply for 4.
+
+Sources: the [IFS Jacker](https://github.com/ninjamida/ifs-jacker) readme
+and the [ff-vds](https://github.com/DIEHARDave/ff-vds) field reports (a VDS
+in an AD5X IFS socket works over RS-485 on three pins: A, B, GND).
+
+**Which physical pin carries which signal is not measured yet.** Find it
+before wiring, printer on, nothing plugged in:
+
+1. Find GND: continuity to the printer frame or the PSU negative terminal.
+2. Measure each other pin against GND. The one at a steady 24 V is the
+   supply.
+3. The last two pins are A and B. If a unit never answers, swap them.
+
+Never connect the +24 V pin to an RS-485 module or a board pin.
+
 ## Printer link
 
 - **USB** (default): the board's USB port to any Klipper host. The host
@@ -61,5 +92,6 @@ Change them in `src/board.h` or with build flags.
 
 ## Open questions
 
-- AD5X IFS socket pinout (24 V, GND, A, B order): measure before wiring.
+- AD5X IFS socket pin positions (which pin is 24 V, GND, A, B): see
+  [IFS socket](#ifs-socket), measure before wiring.
 - Whether one AD5X port powers 3 units under load (all motors moving).
