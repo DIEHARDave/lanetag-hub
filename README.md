@@ -35,8 +35,18 @@ LaneTag App (planned).
 
 Each IFS unit gets its own RS-485 transceiver; all of them share one UART
 on the board, and the firmware picks the unit it talks to with each
-transceiver's enable pin. The printer side is the board's USB port (any
-Klipper host) or, on an AD5X, the printer's own IFS port.
+transceiver's enable pin.
+
+The same firmware serves two printer links and answers on the one that
+asks, so you only choose how to wire it:
+
+| Printer | Link | Needs |
+|---|---|---|
+| AD5X | the printer's own **IFS port** (RS-485), like an IFS Jacker; the port also powers the hub and the IFS units | one more RS-485 module |
+| Any other Klipper printer (or an AD5X) | the board's **USB** port | a 24 V supply for the IFS units |
+
+Connect only one of them to a running printer: the units can't take orders
+from two.
 
 To the host it is one IFS: channel 6 is unit 2's channel 2, `F13` reports
 the merged status plus `channel_count: 8`, and `Z2` identifies the board.
@@ -48,10 +58,11 @@ Host support:
   [ifs-n-channels](https://github.com/DIEHARDave/kiln-os/tree/ifs-n-channels)
   branch reads `channel_count`.
 - **Z-Mod (AD5X)**: requires
-  [zmod_afc_full](https://github.com/DIEHARDave/zmod_afc_full). Z-Mod only
-  talks to the IFS socket (`/dev/ttyS4`); zmod_afc_full's `ifs_port` option
-  points it at the hub's USB port and gives AFC a lane for every channel. See
-  its README, section "LaneTag Hub".
+  [zmod_afc_full](https://github.com/DIEHARDave/zmod_afc_full). Its
+  `ifs_port` option says where the hub is and gives AFC a lane for every
+  channel: `/dev/ttyS4` for the IFS port, or the hub's
+  `/dev/serial/by-id/...` name for USB. See its README, section "LaneTag
+  Hub".
 - **Other Klipper printers**: Kiln OS's IFS module over the USB port; see
   [klipper/README.md](klipper/README.md) (AFC works on top of it).
 
@@ -64,7 +75,7 @@ pio run -e rp2040-zero -t upload     # or xiao-rp2350, esp32-c3, esp32-s3
 ```
 
 Settings are build flags for now (see `src/board.h`): `UNITS` (1-4,
-default 2), `UNIT_TYPES`, `HOST_LINK`, pins.
+default 2), `UNIT_TYPES`, `HOST_LINK` (default: USB and IFS port both), pins.
 
 Wiring and parts: [docs/wiring.md](docs/wiring.md).
 

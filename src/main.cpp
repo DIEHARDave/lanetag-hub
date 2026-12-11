@@ -1,8 +1,11 @@
 // lanetag-hub: two to four Flashforge IFS units on one link, seen by the
 // printer as one IFS with 8, 12 or 16 channels. The printer link is the
-// board's USB port (any Klipper host) or a UART, optionally through an
-// RS-485 transceiver on the AD5X's IFS port.
+// board's USB port (any Klipper host) or a UART, usually through an RS-485
+// transceiver on the AD5X's IFS port. The default build serves both.
 #include <Arduino.h>
+#if defined(ARDUINO_ARCH_ESP32)
+#include <driver/gpio.h>
+#endif
 
 #include "board.h"
 #include "mux.h"
@@ -13,20 +16,14 @@ namespace {
 
 #if defined(ARDUINO_ARCH_RP2040)
 SerialUART& ifsPort = IFS_SERIAL;
-#if HOST_LINK != HOST_LINK_USB
+#if HOST_HAS_UART
 SerialUART& hostPort = HOST_SERIAL;
 #endif
 #else
 HardwareSerial ifsPort(IFS_UART_NUM);
-#if HOST_LINK != HOST_LINK_USB
+#if HOST_HAS_UART
 HardwareSerial hostPort(HOST_UART_NUM);
 #endif
-#endif
-
-#if HOST_LINK == HOST_LINK_USB
-Stream& host = Serial;
-#else
-Stream& host = hostPort;
 #endif
 
 constexpr int EN_RX_LEVEL = EN_TX_LEVEL == HIGH ? LOW : HIGH;
@@ -125,23 +122,55 @@ void setupUnits() {
     }
 }
 
-// Host input: a command ends at '\n' or, like the IFS's own idle-line
-// receive, after a pause in the byte stream.
-std::string line;
-uint32_t lastByte = 0;
+// One link to the printer. A command ends at '\n' or, like the IFS's own
+// idle-line receive, after a pause in the byte stream. Each link has its own
+// line buffer, and a reply goes only to the link the command came from.
+class HostLink {
+public:
+    HostLink(Stream& port, int en) : port_(port), en_(en) {}
 
-void reply(const std::string& text) {
-    if (text.empty()) return;
-#if HOST_LINK == HOST_LINK_RS485
-    digitalWrite(HOST_EN, EN_TX_LEVEL);
+    void begin() {
+        if (en_ < 0) return;
+        pinMode(en_, OUTPUT);
+        digitalWrite(en_, EN_RX_LEVEL);
+    }
+
+    void poll() {
+        while (port_.available()) {
+            char c = port_.read();
+            lastByte_ = micros();
+            if (c == '\n')
+                run();
+            else if (line_.size() < 200)
+                line_ += c;
+        }
+        if (!line_.empty() && micros() - lastByte_ >= REPLY_GAP_US) run();
+    }
+
+private:
+    void run() {
+        std::string text = mux_.handle(line_);
+        line_.clear();
+        if (text.empty()) return;
+        if (en_ >= 0) digitalWrite(en_, EN_TX_LEVEL);
+        port_.write(reinterpret_cast<const uint8_t*>(text.data()), text.size());
+        port_.write("\r\n", 2);
+        port_.flush();
+        if (en_ >= 0) digitalWrite(en_, EN_RX_LEVEL);
+    }
+
+    Stream& port_;
+    int en_;                    // transceiver enable pin, -1 = none
+    std::string line_;
+    uint32_t lastByte_ = 0;
+};
+
+#if HOST_HAS_USB
+HostLink usbHost(Serial, -1);
 #endif
-    host.write(reinterpret_cast<const uint8_t*>(text.data()), text.size());
-    host.write("\r\n", 2);
-    host.flush();
-#if HOST_LINK == HOST_LINK_RS485
-    digitalWrite(HOST_EN, EN_RX_LEVEL);
+#if HOST_HAS_UART
+HostLink uartHost(hostPort, HOST_HAS_EN ? HOST_EN : -1);
 #endif
-}
 
 void beginPort(decltype(ifsPort)& port, int tx, int rx) {
 #if defined(ARDUINO_ARCH_RP2040)
@@ -149,9 +178,11 @@ void beginPort(decltype(ifsPort)& port, int tx, int rx) {
     port.setRX(rx);
     port.setFIFOSize(512);
     port.begin(IFS_BAUD);
+    gpio_pull_up(rx);       // idle level while nothing drives the line
 #else
     port.setRxBufferSize(512);
     port.begin(IFS_BAUD, SERIAL_8N1, rx, tx);
+    gpio_pullup_en(gpio_num_t(rx));
 #endif
 }
 
@@ -165,28 +196,17 @@ void setup() {
     beginPort(ifsPort, IFS_TX, IFS_RX);
     ifsBus.begin();
     setupUnits();
-#if HOST_LINK != HOST_LINK_USB
+#if HOST_HAS_UART
+    uartHost.begin();
     beginPort(hostPort, HOST_TX, HOST_RX);
-#endif
-#if HOST_LINK == HOST_LINK_RS485
-    pinMode(HOST_EN, OUTPUT);
-    digitalWrite(HOST_EN, EN_RX_LEVEL);
 #endif
 }
 
 void loop() {
-    while (host.available()) {
-        char c = host.read();
-        lastByte = micros();
-        if (c == '\n') {
-            reply(mux_.handle(line));
-            line.clear();
-        } else if (line.size() < 200) {
-            line += c;
-        }
-    }
-    if (!line.empty() && micros() - lastByte >= REPLY_GAP_US) {
-        reply(mux_.handle(line));
-        line.clear();
-    }
+#if HOST_HAS_USB
+    usbHost.poll();
+#endif
+#if HOST_HAS_UART
+    uartHost.poll();
+#endif
 }

@@ -103,13 +103,19 @@ Never connect the +24 V pin to an RS-485 module or a board pin.
 
 ## Printer link
 
-- **USB** (default): the board's USB port to any Klipper host. The host
+The default firmware answers on both links. Wire one of them:
+
+- **USB**: the board's USB port to any Klipper host. The host
   sees a serial port and talks IFS to it. On an AD5X with Z-Mod this needs
   [zmod_afc_full](https://github.com/DIEHARDave/zmod_afc_full) with
   `ifs_port` set to the hub's port.
-- **AD5X IFS port** (`-DHOST_LINK=HOST_LINK_RS485`): one more RS-485
-  module on the host UART, EN on `HOST_EN`, A/B to the printer's IFS
-  socket.
+- **AD5X IFS port**: one more RS-485 module on the host UART (Host TX to
+  RXD, Host RX to TXD, EN to Host EN), A/B to the printer's IFS socket. On
+  Z-Mod set zmod_afc_full's `ifs_port: /dev/ttyS4`.
+
+**Don't feed the board from two 5 V sources.** With the buck converter on
+the board's 5 V pin, disconnect it before plugging in USB (to flash, for
+example), or put a Schottky diode in the converter's 5 V line.
 
 ## Default pins
 

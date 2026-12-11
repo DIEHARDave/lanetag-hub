@@ -3,13 +3,14 @@
 //
 // Wiring (docs/wiring.md): one 3.3 V RS-485 transceiver per IFS unit, all
 // on one UART (DI to TX, RO to RX), each with its own EN pin (DE and RE
-// tied together). Optionally one more transceiver to the printer's IFS
-// port; the default printer link is the board's USB port.
+// tied together). The printer link is the board's USB port or one more
+// transceiver on the printer's IFS port; the default build answers on both.
 #pragma once
 
 #define HOST_LINK_USB   0   // USB CDC (any Klipper host)
 #define HOST_LINK_UART  1   // 3.3 V UART, no transceiver
 #define HOST_LINK_RS485 2   // UART through an RS-485 transceiver (AD5X IFS port)
+#define HOST_LINK_BOTH  3   // USB and RS485; a reply goes to the link that asked
 
 #if defined(LANETAG_BOARD_RP2040_ZERO)
 // Waveshare RP2040-Zero. IFS bus on UART1 (GP4/GP5), host UART on UART0.
@@ -66,8 +67,11 @@
 #endif
 
 #ifndef HOST_LINK
-#define HOST_LINK HOST_LINK_USB
+#define HOST_LINK HOST_LINK_BOTH
 #endif
+#define HOST_HAS_USB  (HOST_LINK == HOST_LINK_USB || HOST_LINK == HOST_LINK_BOTH)
+#define HOST_HAS_UART (HOST_LINK != HOST_LINK_USB)
+#define HOST_HAS_EN   (HOST_LINK == HOST_LINK_RS485 || HOST_LINK == HOST_LINK_BOTH)
 #ifndef UNITS
 #ifdef IFS_UNITS                // the 0.1 name
 #define UNITS IFS_UNITS
