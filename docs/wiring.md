@@ -59,8 +59,23 @@ Sources: the [IFS Jacker](https://github.com/ninjamida/ifs-jacker) readme
 and the [ff-vds](https://github.com/DIEHARDave/ff-vds) field reports (a VDS
 in an AD5X IFS socket works over RS-485 on three pins: A, B, GND).
 
-**Which physical pin carries which signal is not measured yet.** Find it
-before wiring, printer on, nothing plugged in:
+Reported layout (not measured yet), latch at the top:
+
+```
+      [ Retaining clip / latch ]
+    +----------------------------+
+    |   [ Pin 1 ]    [ Pin 2 ]   |  <-- Power (24 V / GND)
+    |                            |
+    |   [ Pin 3 ]    [ Pin 4 ]   |  <-- Data (RS-485 A / B)
+    +----------------------------+
+```
+
+The row next to the latch is power, the other row is data. Which pin of
+the power row is 24 V and which is GND is not known, nor which data pin is
+A. Left and right also swap between the socket and the plug, and between
+the mating face and the wire side.
+
+**Confirm every pin before wiring**, printer on, nothing plugged in:
 
 1. Find GND: continuity to the printer frame or the PSU negative terminal.
 2. Measure each other pin against GND. The one at a steady 24 V is the
