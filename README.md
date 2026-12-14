@@ -108,5 +108,5 @@ and observed behavior; it contains no IFS Jacker code.
 
 ## License
 
-MIT, except `klipper/ifs.py` (from Kiln OS), which is GPLv3; see
-`klipper/LICENSE`.
+GNU GPLv3; see `LICENSE`. `klipper/ifs.py` comes from Kiln OS and is
+also GPLv3 (`klipper/LICENSE`).

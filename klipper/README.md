@@ -73,4 +73,4 @@ kiln` is the same backend under its older name.
 
 `ifs.py` is Kiln OS's `klipper/extras/ifs.py`, branch `ifs-n-channels`
 (commit 224e8d1), unchanged, under the GNU GPLv3 (`LICENSE` in this
-folder). The rest of LaneTag Hub is MIT.
+folder). The rest of LaneTag Hub is also GPLv3.
