@@ -37,6 +37,21 @@
 #define HOST_RX 5
 #define HOST_EN 7
 
+#elif defined(LANETAG_BOARD_XIAO_SAMD21)
+// Seeed XIAO SAMD21. IFS bus on Serial1 = D6 (TX) / D7 (RX), SERCOM4; EN on
+// D0-D3. Host UART on SERCOM2 = D4 (TX) / D5 (RX), the I2C pins (the hub
+// has no I2C), EN on D8. The UART pins are fixed by the SERCOM pads.
+#define LANETAG_BOARD_NAME "xiao-samd21"
+#define IFS_SERIAL Serial1
+#define IFS_SERCOM SERCOM4
+#define IFS_TX 6
+#define IFS_RX 7
+#define IFS_EN_PINS {0, 1, 2, 3}
+#define HOST_SERCOM SERCOM2
+#define HOST_TX 4
+#define HOST_RX 5
+#define HOST_EN 8
+
 #elif defined(LANETAG_BOARD_ESP32_C3)
 // ESP32-C3 SuperMini / DevKitM. USB is the built-in USB Serial/JTAG, so
 // both UARTs are free. Strapping pins 2, 8 and 9 are left alone.

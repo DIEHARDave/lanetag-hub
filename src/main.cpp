@@ -19,6 +19,13 @@ SerialUART& ifsPort = IFS_SERIAL;
 #if HOST_HAS_UART
 SerialUART& hostPort = HOST_SERIAL;
 #endif
+#elif defined(ARDUINO_ARCH_SAMD)
+Uart& ifsPort = IFS_SERIAL;
+#if HOST_HAS_UART
+// The core has one UART (Serial1); the host link gets SERCOM2 on D4/D5:
+// TX on pad 0, RX on pad 1.
+Uart hostPort(&sercom2, HOST_RX, HOST_TX, SERCOM_RX_PAD_1, UART_TX_PAD_0);
+#endif
 #else
 HardwareSerial ifsPort(IFS_UART_NUM);
 #if HOST_HAS_UART
@@ -27,6 +34,36 @@ HardwareSerial hostPort(HOST_UART_NUM);
 #endif
 
 constexpr int EN_RX_LEVEL = EN_TX_LEVEL == HIGH ? LOW : HIGH;
+
+#if defined(ARDUINO_ARCH_SAMD)
+Sercom* sercomOf(Stream& port) {
+    if (&port == &ifsPort) return IFS_SERCOM;
+#if HOST_HAS_UART
+    if (&port == &hostPort) return HOST_SERCOM;
+#endif
+    return nullptr;             // USB
+}
+#endif
+
+// Call before writing a message that sendDone() waits for.
+void sendStart(Stream& port) {
+#if defined(ARDUINO_ARCH_SAMD)
+    if (Sercom* s = sercomOf(port)) s->USART.INTFLAG.reg = SERCOM_USART_INTFLAG_TXC;
+#else
+    (void)port;
+#endif
+}
+
+// Returns once the last stop bit is on the wire, so EN can flip.
+void sendDone(Stream& port) {
+    port.flush();
+#if defined(ARDUINO_ARCH_SAMD)
+    // The SAMD core's flush returns as soon as the last byte has left the
+    // data register, while it is still shifting out: wait for TXC too.
+    if (Sercom* s = sercomOf(port))
+        while (!s->USART.INTFLAG.bit.TXC) {}
+#endif
+}
 
 // The IFS units, one RS-485 transceiver each, all on one UART. With DE and
 // RE tied to one EN pin, a transceiver either drives its unit's bus (and
@@ -53,9 +90,10 @@ public:
                   std::string& reply) override {
         while (port_.available()) port_.read();
         direction(unit, EN_TX_LEVEL, EN_RX_LEVEL);
+        sendStart(port_);
         port_.write(reinterpret_cast<const uint8_t*>(cmd.data()), cmd.size());
         port_.write("\r\n", 2);
-        port_.flush();                      // until the last stop bit is out
+        sendDone(port_);
         direction(unit, EN_RX_LEVEL, EN_TX_LEVEL);
 
         uint32_t start = millis(), last = 0;
@@ -153,9 +191,10 @@ private:
         line_.clear();
         if (text.empty()) return;
         if (en_ >= 0) digitalWrite(en_, EN_TX_LEVEL);
+        sendStart(port_);
         port_.write(reinterpret_cast<const uint8_t*>(text.data()), text.size());
         port_.write("\r\n", 2);
-        port_.flush();
+        sendDone(port_);
         if (en_ >= 0) digitalWrite(en_, EN_RX_LEVEL);
     }
 
@@ -179,6 +218,12 @@ void beginPort(decltype(ifsPort)& port, int tx, int rx) {
     port.setFIFOSize(512);
     port.begin(IFS_BAUD);
     gpio_pull_up(rx);       // idle level while nothing drives the line
+#elif defined(ARDUINO_ARCH_SAMD)
+    (void)tx;               // fixed by the SERCOM pads (board.h)
+    port.begin(IFS_BAUD);
+    const PinDescription& pin = g_APinDescription[rx];
+    PORT->Group[pin.ulPort].PINCFG[pin.ulPin].bit.PULLEN = 1;
+    PORT->Group[pin.ulPort].OUTSET.reg = 1ul << pin.ulPin;     // pull up
 #else
     port.setRxBufferSize(512);
     port.begin(IFS_BAUD, SERIAL_8N1, rx, tx);
@@ -188,11 +233,19 @@ void beginPort(decltype(ifsPort)& port, int tx, int rx) {
 
 }  // namespace
 
+#if defined(ARDUINO_ARCH_SAMD) && HOST_HAS_UART
+void SERCOM2_Handler() { hostPort.IrqHandler(); }
+#endif
+
 void setup() {
 #if defined(ARDUINO_ARCH_RP2040)
     Serial.ignoreFlowControl(true);     // write even while DTR is low
 #endif
+#if defined(ARDUINO_ARCH_SAMD)
+    Serial.beginWithoutDTR(IFS_BAUD);   // likewise for the SAMD core
+#else
     Serial.begin(IFS_BAUD);
+#endif
     beginPort(ifsPort, IFS_TX, IFS_RX);
     ifsBus.begin();
     setupUnits();

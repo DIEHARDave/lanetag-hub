@@ -41,6 +41,7 @@ different speed and framing.
 | ESP32-S3 | third UART |
 | ESP32-C3 | UART0, only with the USB printer link |
 | RP2040 / RP2350 | PIO UART (both hardware UARTs are taken) |
+| XIAO SAMD21 | SERCOM0: D10 (TX) / D9 (RX) |
 
 Framing (`src/bambu_bus.h`): start byte `0x3D`; short packets (byte 1 ≥
 `0x80`) with a type byte, long packets with 16-bit little-endian

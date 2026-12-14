@@ -7,7 +7,7 @@
 
 | Part | Count | Notes |
 |---|---|---|
-| Board: RP2040-Zero, XIAO RP2350, ESP32-C3 SuperMini or ESP32-S3 DevKitC | 1 | |
+| Board: RP2040-Zero, XIAO RP2350, XIAO SAMD21, ESP32-C3 SuperMini or ESP32-S3 DevKitC | 1 | |
 | 3.3 V RS-485 transceiver module with **separate DE and RE pins** (MAX3485, SP3485) | 1 per IFS | Not 5 V MAX485 boards (5 V on RO harms the MCU), not "automatic direction" modules (a unit can't be picked) |
 | 3.3 V RS-485 module for the printer side | 1 | Only for the AD5X IFS port link; not needed with USB |
 | 4-pin Molex Micro-Fit 3.0 sockets / plugs | 1 per IFS (+1 printer side) | The IFS cable connector |
@@ -123,6 +123,7 @@ example), or put a Schottky diode in the converter's 5 V line.
 |---|---|---|---|
 | RP2040-Zero | GP4 / GP5 (UART1) | GP6, GP7, GP8, GP9 | GP0 / GP1 / GP2 (UART0) |
 | XIAO RP2350 | D6 (GP0) / D7 (GP1) | D0, D1, D2, D4 | D9 (GP4) / D3 (GP5) / D5 |
+| XIAO SAMD21 | D6 / D7 (SERCOM4) | D0, D1, D2, D3 | D4 / D5 / D8 (SERCOM2; UART pins fixed) |
 | ESP32-C3 | GPIO4 / GPIO5 (UART1) | GPIO6, 7, 10, 3 | GPIO21 / GPIO20 / GPIO1 (UART0) |
 | ESP32-S3 | GPIO17 / GPIO18 (UART1) | GPIO4, 5, 6, 7 | GPIO15 / GPIO16 / GPIO8 (UART2) |
 

@@ -6,7 +6,7 @@
 # LaneTag Hub (lanetag-hub)
 
 One board for filament accessories on any Klipper printer. Runs on
-RP2040, RP2350 and ESP32 boards.
+RP2040, RP2350, SAMD21 and ESP32 boards.
 
 - **IFS** (now): two to four IFS units on one link, seen by the printer as
   one IFS with 8, 12 or 16 channels.
@@ -71,7 +71,7 @@ Host support:
 [PlatformIO](https://platformio.org/):
 
 ```sh
-pio run -e rp2040-zero -t upload     # or xiao-rp2350, esp32-c3, esp32-s3
+pio run -e rp2040-zero -t upload     # or xiao-rp2350, xiao-samd21, esp32-c3, esp32-s3
 ```
 
 Settings are build flags for now (see `src/board.h`): `UNITS` (1-4,
