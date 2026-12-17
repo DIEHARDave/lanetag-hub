@@ -228,6 +228,23 @@ void testCachedStatus() {
     st = m.handle("F13");
     check(st.find("FFS_state: 21 ") != std::string::npos, "F13 shows the load", st);
 
+    // Right after a command, before any refresh: the next F13 asks the
+    // present unit itself (a move may have started that the readings do
+    // not show yet), not the absent one; the one after is cached again.
+    int a0, a1;
+    expect(m.handle("F112"), "F112 ok. yes.", "stop");
+    a0 = bus.calls[0]; a1 = bus.calls[1];        // F112 itself went to both
+    st = m.handle("F13");
+    check(st.find("FFS_state: 5 ") != std::string::npos, "live F13 after a stop", st);
+    check(bus.calls[0] == a0 + 1, "present unit asked live");
+    check(bus.calls[1] == a1, "absent unit not asked");
+    m.handle("F13");
+    check(bus.calls[0] == a0 + 1, "then cached again");
+    expect(m.handle("F10 C2"), "F10 ok. FFS channel 2 feeding.", "load again");
+    st = m.handle("F13");
+    check(st.find("FFS_state: 21 ") != std::string::npos,
+          "F13 right after a load shows it, no refresh needed", st);
+
     // Present units every REFRESH_MS, the absent one only every ABSENT_MS.
     t += 20;
     while (m.refresh(t)) {}                              // drain due polls

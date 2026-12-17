@@ -173,7 +173,8 @@ std::string Mux::handle(const std::string& raw) {
         return reply;
     }
     if (num != 13 && num != 21 && num != 22 && num != 19)
-        for (Reading& r : readings_) r.due = true;     // may change state
+        for (Reading& r : readings_)       // may change state; a unit
+            if (r.ok) r.due = true;        // known absent keeps its pace
     switch (num) {
     case 13: return status();
     case 22: return insertMask();
@@ -238,6 +239,19 @@ int Mux::shiftState(int state, int unit) {
     return state;
 }
 
+void Mux::pollUnit(int u) {
+    Reading& r = readings_[u];
+    std::string reply;
+    Status st;
+    r.ok = send(u, "F13", reply) && parseStatus(reply, st);
+    if (r.ok) {
+        r.st = st;
+        r.okAt = now_;
+    }
+    r.polledAt = now_;
+    r.due = false;
+}
+
 bool Mux::refresh(uint32_t nowMs) {
     now_ = nowMs;
     clock_ = true;
@@ -246,15 +260,7 @@ bool Mux::refresh(uint32_t nowMs) {
         Reading& r = readings_[u];
         uint32_t every = r.ok ? REFRESH_MS : ABSENT_MS;
         if (!r.due && nowMs - r.polledAt < every) continue;
-        std::string reply;
-        Status st;
-        r.ok = send(u, "F13", reply) && parseStatus(reply, st);
-        if (r.ok) {
-            r.st = st;
-            r.okAt = nowMs;
-        }
-        r.polledAt = nowMs;
-        r.due = false;
+        pollUnit(u);
         nextPoll_ = (u + 1) % units_;
         return true;
     }
@@ -268,6 +274,11 @@ std::string Mux::status() {
     if (clock_)
         for (int u = 0; u < units_; u++) {
             const Reading& r = readings_[u];
+            // A command since this unit's last reading may have started a
+            // move the reading does not show yet, and a host waits for
+            // "ready" right after one (Klipper's ifs.py: F11, then F13
+            // until ready). Ask the unit itself, as a real IFS answers.
+            if (r.ok && r.due) pollUnit(u);
             ok[u] = r.ok && now_ - r.okAt <= STALE_MS;
             if (ok[u]) {
                 st[u] = r.st;

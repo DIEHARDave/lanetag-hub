@@ -70,6 +70,7 @@ private:
     };
 
     bool send(int unit, const std::string& cmd, std::string& reply);
+    void pollUnit(int u);       // F13 into readings_[u]
     std::string status();
     std::string mergeStatus(const Status* st, const bool* ok);
     std::string insertMask();

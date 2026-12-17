@@ -76,14 +76,20 @@ the next exchange; a slow reply does not, and every reply after it is one
 behind (seen on an AD5X: `F24` got the previous `F13`'s reply and the
 load failed).
 
-So `F13` is never relayed while the host waits. While both host links are
-idle the board asks each unit for `F13` in turn: answering units every
-250 ms, missing ones every 3 s (each costs a full reply timeout), and
-every unit right after a command that may change state. `F13` is then
-built from those readings at once (about 1 ms); readings older than 2 s
-are not used, and without any the units are asked directly, as before.
-Other commands go to the unit while the host waits; a unit answers them
-within a few ms.
+So `F13` is mostly not relayed while the host waits. While both host
+links are idle the board asks each unit for `F13` in turn: answering units
+every 250 ms, missing ones every 3 s (each costs a full reply timeout).
+`F13` is then built from those readings at once (about 1 ms); readings
+older than 2 s are not used, and without any the units are asked directly.
+
+One exception: the first `F13` after any other command asks the answering
+units themselves (a missing unit keeps its pace). A host waits for
+"ready" right after a move command (Klipper's `ifs.py`: `F11`, then `F13`
+until ready), and a reading from before the command would still say
+ready: the host's next move would cut the first one short. A unit answers
+that `F13` in a few tens of ms, inside Zmod's 200 ms wait for a first
+byte. Other commands
+go to the unit while the host waits; a unit answers them within a few ms.
 
 ## Differences from the IFS Jacker
 
