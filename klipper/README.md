@@ -29,6 +29,7 @@ cd ~ && git clone https://github.com/DIEHARDave/lanetag-hub
 [ifs]
 serial: /dev/serial/by-id/usb-...       # the hub's USB port
 channels: auto                          # from the hub: 4 x units
+head_sensor: filament_switch_sensor toolhead   # your toolhead sensor
 # The machine's own moves around a change (examples; see ifs.py for all
 # options and the parameters each template gets):
 cut_gcode:
@@ -52,11 +53,12 @@ gcode: IFS_SWAP CHANNEL={printer.ifs.tool_map["0"]}
 
 Check it: `IFS_STATUS`, then `T0`.
 
-**Known limit:** the module's `head_sensor` option reads an analog sensor
-(the AD5X's, through `query_adc`), not a `filament_switch_sensor`. Without
-it a load runs the full `load_length` instead of stopping when filament
-reaches the toolhead. Supporting switch sensors needs a change in `ifs.py`
-(to be offered to Kiln OS).
+**Toolhead sensor:** set `head_sensor` to your toolhead (or runout) filament
+sensor by its full name, e.g. `head_sensor: filament_switch_sensor
+toolhead`. Loads stop when it sees filament, unloads end when it clears, and
+`IFS_TUNE` needs it. Without it a load runs the full `load_length`. (On the
+AD5X it is the analog sensor's `query_adc` name instead.) The sensor must sit
+after the point where the lanes merge.
 
 ## With AFC
 
@@ -99,8 +101,10 @@ that option, pending upstream.
 
 ## Files and license
 
-`ifs.py` is Kiln OS's `klipper/extras/ifs.py`, branch `ifs-n-channels`
-(commit 224e8d1), unchanged. `AFC_IFS.py` is AFC's IFS unit as in
+`ifs.py` is Kiln OS's `klipper/extras/ifs.py` from the fork
+DIEHARDave/kiln-os, branch `ifs-switch-sensor`: Kiln OS v1.2.1's module
+with more than four channels (`ifs-n-channels-v1.2`) and `head_sensor`
+taking a Klipper filament sensor (to be offered to Kiln OS). `AFC_IFS.py` is AFC's IFS unit as in
 zmod_afc_full and KILN_AFC (it follows AFC v1.3.0); keep the three copies
 identical. Both are under the GNU GPLv3 (`LICENSE` in this folder). The
 rest of LaneTag Hub is also GPLv3.

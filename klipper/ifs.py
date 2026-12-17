@@ -63,8 +63,10 @@ CHANNEL_ACTIVITY = {7: "clamped", 10: "loading", 11: "loading",
 # "refill".
 OPERATIONS = ("load", "unload", "swap", "eject", "prefeed", "refill", "tune",
               "select", "feed", "retract")
+# homing: the IFS selector; homing_printer: G28 before a toolhead
+# operation started with HOME=1 (_require_homed)
 PHASES = ("heating", "cutting", "unloading", "homing", "selecting", "feeding",
-          "purging", "priming")
+          "purging", "priming", "homing_printer")
 
 # Nozzle temperature to move each material at (handling, not printing),
 # as FX's ifs_materials.py uses. Override or add with temp_<type> in [ifs].
@@ -99,6 +101,28 @@ RECONNECT_INTERVAL = 10.
 MCU_FEED_STEP_TIME = .5
 # Toolhead runout sensor stays off this long after a pre-feed (seconds)
 RUNOUT_SETTLE_TIME = 2.
+# MCU mode: the IFS's status light, two output pins of
+# generic-flashforge-ifs.cfg (a leading "_" keeps them out of Fluidd's and
+# Mainsail's outputs). Green while ready, blinking while an operation runs,
+# red after a failure (IFS_LED). Seconds between updates: one blink half,
+# so green blinks at 1 Hz.
+LED_RED = "output_pin _ifs_led_red"
+LED_GREEN = "output_pin _ifs_led_green"
+LED_INTERVAL = .5
+# IFS_FIND_HEAD_SLOT: the extruder-only retract goes in steps this long
+# (mm), the toolhead sensor read after each (it reports about every 0.3 s)
+FIND_STEP = 5.
+# IFS_FIND_HEAD_SLOT outcomes (printer.ifs find_result, the wizard's prompt):
+# found: the slot, unloaded; pick: the extruder alone clears the toolhead
+# sensor on this printer, so pulling a lane can't tell the slot: the strand
+# was put back, the user names the slot; tube: a strand sits in the tube
+# above the sensor (as pick, but it did not come back; or the find failed
+# or was stopped after the strand had left the sensor): loads are refused
+# until the slot is named (SLOT=n) or IFS_SET_CHANNEL CHANNEL=0 says it was
+# pulled out; none: no slot cleared the sensor (pull it out by hand);
+# error: anything else stopped it (IFS_STOP, a fault); "" none run, or a
+# refusal before anything moved
+FIND_RESULTS = ("found", "pick", "tube", "none", "error")
 
 # Swap tuning (IFS_TUNE, QuickSwap-like; ideas from ninjamida/quickswap-5x,
 # MIT, no code used). Feed speeds tried, in mm/min; the sweep starts at
@@ -122,6 +146,29 @@ class IfsError(Exception):
     def __init__(self, msg, fault=True):
         Exception.__init__(self, msg)
         self.fault = fault
+
+class SlotEmpty(IfsError):
+    """A tuning feed failed because the slot's filament is gone from the
+    IFS (it came out mid-run): reported as such, never read as a speed or
+    tube limit. Not a fault: nothing to reset, put it back and retry."""
+    def __init__(self, chan):
+        IfsError.__init__(self, "slot %d: no filament at the IFS (did it "
+                          "come out?): put it back, then Retry" % (chan,),
+                          fault=False)
+        self.chan = chan
+
+class HeadNotClear(IfsError):
+    """A lane pulled back its whole unload length and the toolhead sensor
+    still sees filament (_retract_until_clear)."""
+
+# printer.ifs.loaded_source: how Kiln knows the slot in the nozzle. "kiln":
+# a load or swap of Kiln's own (also a channel saved before this field
+# existed); "user": named (IFS_SET_CHANNEL CHANNEL=n, IFS_FIND_HEAD_SLOT
+# SLOT=n); "adopted": only a guess at startup (_adopt_loaded); "" nothing
+# loaded. Saved as ifs_loaded_source, only "user" and "adopted" (absent or
+# None: "kiln")
+LOADED_SOURCES = ("kiln", "user", "adopted")
+SAVED_SOURCES = ("user", "adopted")
 
 def decode_activity(state, count=UNIT_CHANNELS, active=0):
     """FFS_state -> (activity name, channel or 0); (None, None) if unknown.
@@ -172,6 +219,79 @@ def parse_material(text):
     if not re.match(r"^[A-Za-z0-9+_.-]{1,16}$", text):
         raise ValueError(text)
     return text.upper()
+
+# A slot's spool details (IFS_SET_MATERIAL SPOOL_ID= VENDOR= NAME=
+# FILAMENT_ID= BED_TEMP=, plugin API 1.12, issue #101): kept per slot with
+# the type, colour and temperature, written by kiln_lanes into lane_data.
+SPOOL_FIELDS = ('spool_id', 'vendor', 'name', 'filament_id', 'bed_temp')
+SPOOL_TEXT_MAX = 64
+# Characters a slot text can't hold: quotes and the backslash would break
+# the SAVE_VARIABLE line the materials are saved with (a Python repr in
+# double quotes), ";" starts a G-code comment, "%" breaks save_variables'
+# file (configparser interpolation: the save fails, Klipper shuts down;
+# "%(x)s" is written but the file can't be read back at the next start)
+SPOOL_TEXT_BAD = frozenset('"\'\\;%')
+# [heater_bed] max_temp in ad5x.cfg
+BED_TEMP_MAX = 130
+SPOOL_ID_MAX = 2 ** 31 - 1
+
+def empty_material():
+    m = {'type': None, 'color': None, 'temp': None}
+    m.update((f, None) for f in SPOOL_FIELDS)
+    return m
+
+def set_material_type(m, mtype):
+    """Set a slot entry's type (parsed). Another type is another spool:
+    its details (SPOOL_FIELDS) are cleared; the same type keeps them (the
+    screen and the setup wizard send TYPE= again). Every change of a
+    slot's type goes through here."""
+    if mtype != m.get('type'):
+        m.update((f, None) for f in SPOOL_FIELDS)
+    m['type'] = mtype
+
+def parse_slot_text(text):
+    """VENDOR=, NAME=, FILAMENT_ID=: the text as sent (spaces around
+    dropped), None for empty; raises ValueError if it can't be kept."""
+    text = ("" if text is None else str(text)).strip()
+    if not text:
+        return None
+    if (len(text) > SPOOL_TEXT_MAX or not text.isprintable()
+            or SPOOL_TEXT_BAD.intersection(text)):
+        raise ValueError(text)
+    return text
+
+def parse_spool_id(text):
+    """SPOOL_ID=: a Spoolman spool id (whole number from 1), None for
+    empty; raises ValueError otherwise."""
+    if isinstance(text, bool):
+        raise ValueError(text)
+    text = ("" if text is None else str(text)).strip()
+    if not text:
+        return None
+    # No leading zeros: "012" is refused, not read as 12
+    if not re.match(r"^[1-9][0-9]{0,9}$", text) or \
+            int(text) > SPOOL_ID_MAX:
+        raise ValueError(text)
+    return int(text)
+
+def parse_bed_temp(text):
+    """BED_TEMP=: degrees 0..BED_TEMP_MAX, a plain whole number or decimal
+    (rounded to whole degrees); None for empty or 0. Raises ValueError
+    otherwise, also for a value above 0 that rounds to 0."""
+    if isinstance(text, bool):
+        raise ValueError(text)
+    text = ("" if text is None else str(text)).strip()
+    if not text:
+        return None
+    if not re.match(r"^[0-9]{1,3}(\.[0-9]{1,3})?$", text):
+        raise ValueError(text)
+    t = float(text)
+    if t > BED_TEMP_MAX:
+        raise ValueError(text)
+    deg = int(round(t))
+    if t > 0. and not deg:
+        raise ValueError(text)
+    return deg or None
 
 def flush_volume(old, new):
     """Purge volume for a colour change, in the slicer's units (60..800).
@@ -302,11 +422,14 @@ class IFS:
         # Reproduce the stock app's colour mix-up (see stock_color_quirk)
         self.stock_color_quirk = config.getboolean('stock_color_quirk', False)
         self.load_retries = config.getint('load_retries', 3, minval=0)
-        # Toolhead filament sensor (an ADC registered with query_adc, value
-        # 0..1). Stock reads filament as present when the value is at or
-        # below 0.30 or at or above 0.72, empty in between. During a load the
-        # module sends F112 (stop) as soon as it sees filament, as stock
-        # does. Without it the load runs until the IFS finishes load_length.
+        # Toolhead filament sensor: an ADC registered with query_adc (value
+        # 0..1; the AD5X's), or a Klipper filament sensor object by its full
+        # name, such as "filament_switch_sensor toolhead" (any printer: its
+        # filament_detected is used, the thresholds below are not). Stock
+        # reads the ADC as filament present at or below 0.30 or at or above
+        # 0.72, empty in between. During a load the module sends F112 (stop)
+        # as soon as it sees filament, as stock does. Without it the load
+        # runs until the IFS finishes load_length.
         self.head_sensor = config.get('head_sensor', None)
         self.head_below = config.getfloat('head_sensor_present_below', .30,
                                           minval=0., maxval=1.)
@@ -348,6 +471,18 @@ class IFS:
         # slot material's temperature (MATERIAL_TEMPS, temp_<type>), else
         # default_temp. The old target is restored afterwards.
         self.default_temp = config.getfloat('default_temp', 220., above=0.)
+        # IFS_FIND_HEAD_SLOT (filament in the toolhead from a slot Kiln doesn't
+        # know, e.g. loaded by the stock firmware before the install): the
+        # nozzle temperature when not every slot it may try has a material.
+        # 240 suits PLA and PETG: the find cuts the strand and pulls only the
+        # cold part above the cutter, so the nozzle needs to be past
+        # min_extrude_temp (the extruder backs off and retracts with the
+        # lane) and soft enough that the extruder's back-off doesn't tear a
+        # PETG tip (PETG prints at 230-250); for PLA, 240 is the top of its
+        # range for the minute the find takes. Slots with a material use
+        # their temperature (the hottest of them, as a swap heats).
+        self.find_temp = config.getfloat('find_temp', 240., above=0.)
+        self.find_settle = config.getfloat('find_settle', .4, minval=0.)
         self.material_temps = dict(MATERIAL_TEMPS)
         for opt in config.get_prefix_options('temp_'):
             self.material_temps[opt[5:].upper()] = config.getfloat(
@@ -415,6 +550,18 @@ class IFS:
         self.refill_noticed = set()
         self.refill_notice = ""
         self.prime_length = config.getfloat('prime_length', 12., minval=0.)
+        # Pre-cut retract (experimental, off by default; PR #99, after
+        # QuickSwap and zMod's filament_unload_before_cutting): in a mode 2
+        # swap (the slicer flushes at the box) in a print, the extruder
+        # pulls the old strand back this many mm before the cut, so less of
+        # it is left below the cutter; the prime then feeds as much more.
+        # Only PLA to PLA, the loaded slot Kiln's own, the toolhead sensor
+        # seeing filament, the nozzle hot, flow and speed at 100 %; any
+        # other swap as before. 0 = off.
+        self.pre_cut_retract_length = config.getfloat(
+            'pre_cut_retract_length', 0., minval=0., maxval=20.)
+        self.pre_cut_retract_speed = config.getfloat(
+            'pre_cut_retract_speed', 600., above=0., maxval=600.)
         self.select_timeout = config.getfloat('select_timeout', 30., above=0.)
         self.load_timeout = config.getfloat('load_timeout', 60., above=0.)
         self.unload_timeout = config.getfloat('unload_timeout', 60., above=0.)
@@ -452,15 +599,17 @@ class IFS:
         self.retry_timer = None
         self.version = None
         self.channel = 0          # channel loaded to the toolhead, 0 = none
+        self.channel_source = ""  # LOADED_SOURCES, "" with channel 0
+        self.saved_source = None  # ifs_loaded_source as variables.cfg has it
         # Channels in use (1-based) and slicer tools (0-based); see
         # _set_channel_count. Per-slot lists below hold MAX_CHANNELS, so
         # a count change keeps the slots' materials and tuning.
         self.channels = tuple(range(1, (self.channels_fixed or UNIT_CHANNELS)
                                     + 1))
         self.tools = tuple(c - 1 for c in self.channels)
-        # Per slot: material type, colour '#RRGGBB', temperature override
-        self.materials = [{'type': None, 'color': None, 'temp': None}
-                          for c in range(MAX_CHANNELS)]
+        # Per slot: material type, colour '#RRGGBB', temperature override,
+        # the spool's details (SPOOL_FIELDS)
+        self.materials = [empty_material() for c in range(MAX_CHANNELS)]
         self.tool_map = list(self.channels)     # slicer tool n -> channel
         self.map_mode = "fixed"                 # see MAP_MODES
         # Set by a zMod-compat START_PRINT (IFS_MAP_MODE ZMOD=1): the map mode
@@ -472,6 +621,18 @@ class IFS:
         self.stall = [0] * MAX_CHANNELS
         self.busy = False
         self.is_ready = False     # klippy:ready seen (MCU mode pre-feeds after it)
+        # MCU mode: the status light (LED_RED, LED_GREEN). led_enabled:
+        # IFS_LED ENABLE= (saved: ifs_led); led_pins: (red, green) output_pin
+        # objects, None without them (stock firmware, a config without the
+        # pins); led_sent: the value last sent to each, so only a change is
+        # sent to the IFS; led_sleep: the screen sleeps (IFS_LED SLEEP=,
+        # from HelixScreen; not saved, off at start)
+        self.led_enabled = True
+        self.led_sleep = False
+        self.led_pins = None
+        self.led_sent = [None, None]
+        self.led_blink = False
+        self.led_timer = None
         self.error = None         # last failure, for printer.ifs.error
         self.error_channel = 0    # slot it concerns, 0 = none or unknown
         self.driver_fault = False  # a motor fault: activity driver_error
@@ -501,9 +662,37 @@ class IFS:
         self.tune_progress = None     # 0..1 while IFS_TUNE runs
         self.first_swap_pending = False  # next swap in a print is its first
         self.tune_unloaded = 0        # lane the last IFS_TUNE cut out of the head
+        self.head_found = 0           # slot the last IFS_FIND_HEAD_SLOT found
+        self.find_result = ""         # FIND_RESULTS of the last one, "" none
+        # A find started and has not ended with the toolhead's slot known
+        # (saved: ifs_find_open): the selected lane is then the last one
+        # tried, not the loaded one, so the startup check adopts nothing
+        self.find_open = False
+        # A strand of an unknown slot sits in the tube above the toolhead
+        # sensor (find result "tube", a find or unload that failed after
+        # the strand left the sensor; saved: ifs_tube_blocked): loads,
+        # unloads, tuning and pre-feeds are refused until the slot is named
+        # (IFS_FIND_HEAD_SLOT SLOT=n pulls it back) or IFS_SET_CHANNEL
+        # CHANNEL=0 says it was pulled out by hand
+        self.tube_blocked = False
+        # Its slot when known (a failed unload, a find that had found it;
+        # not saved: after a restart the refusal asks for the slot), 0 not
+        self.tube_slot = 0
+        # During a find: None before the cut, then the slot whose strand
+        # moved (0 not known yet); after a failure it says whether a strand
+        # may be left above the toolhead sensor
+        self.find_strand = None
+        # During an unload (IFS_UNLOAD, a swap's first half): the slot
+        # whose strand the cut and unload are moving, 0 none; after a
+        # failure it says whether that strand may be left in the tube
+        self.unload_strand = 0
         self.tune_message = ""
         self.last_feed = 0.           # mm fed by the last measured feed
         self.mcu_stop_at = None       # MCU: mm moved when the stop fired
+        # _runout_off: operations holding the toolhead runout off now, and
+        # the timer that switches it back on after the last one
+        self.runout_holds = 0
+        self.runout_timer = None
         # Events and commands
         self.printer.register_event_handler("klippy:connect",
                                             self._handle_connect)
@@ -522,7 +711,8 @@ class IFS:
                     "IFS_SET_MATERIAL", "IFS_MATERIALS", "IFS_PREFEED",
                     "IFS_TUNE", "IFS_TUNE_SPEED", "IFS_TUNE_LOAD",
                     "IFS_TUNE_UNLOAD", "IFS_TUNE_RESET", "IFS_SET_FLUSH",
-                    "IFS_AUTO_REFILL", "IFS_MAP_MODE"):
+                    "IFS_AUTO_REFILL", "IFS_MAP_MODE", "IFS_FIND_HEAD_SLOT",
+                    "IFS_LED"):
             self.gcode.register_command(cmd, getattr(self, "cmd_" + cmd),
                                         desc=getattr(self, "cmd_%s_help" % cmd))
     def _register_tools(self):
@@ -588,8 +778,9 @@ class IFS:
             logging.info("ifs: running in native Klipper MCU mode (feeder: %s, selector: %s)",
                          self.feeder_name, self.selector_name)
             if self.head_sensor is None:
-                logging.warning("ifs: MCU mode without head_sensor: every load "
-                                "feeds the full load_length")
+                logging.warning("ifs: MCU mode without head_sensor: loads "
+                                "are refused (only the toolhead sensor can "
+                                "stop the feeder)")
             # One IFS unit driven by Klipper: four channels, no splitter
             if self.channels_fixed and self.channels_fixed != UNIT_CHANNELS:
                 logging.warning("ifs: [ifs] channels is %d, MCU mode has %d",
@@ -678,6 +869,10 @@ class IFS:
             self.channel = 0
         if not 0 <= self.channel <= MAX_CHANNELS:
             self.channel = 0
+        src = v.get('ifs_loaded_source')
+        self.saved_source = src if src in SAVED_SOURCES else None
+        self.channel_source = (self.saved_source or "kiln") \
+            if self.channel else ""
         mats = v.get('ifs_materials')
         colors = v.get('ifs_colors')
         # One entry per slot: 4, or as many as a splitter had
@@ -693,6 +888,19 @@ class IFS:
                 t = m.get('temp')
                 slot['temp'] = float(t) if isinstance(t, (int, float)) \
                     and t > 0 else None
+                # Spool details (1.12); one that can't be used is dropped
+                for f, parse in (('spool_id', parse_spool_id),
+                                 ('vendor', parse_slot_text),
+                                 ('name', parse_slot_text),
+                                 ('filament_id', parse_slot_text),
+                                 ('bed_temp', parse_bed_temp)):
+                    val = m.get(f)
+                    if parse is parse_slot_text and not isinstance(val, str):
+                        val = None
+                    try:
+                        slot[f] = parse(val)
+                    except (TypeError, ValueError):
+                        slot[f] = None
         elif isinstance(colors, (list, tuple)) and 1 <= len(colors) <= MAX_CHANNELS:
             for slot, c in zip(self.materials, colors):
                 slot['color'] = format_color(c)
@@ -706,6 +914,9 @@ class IFS:
         ar = v.get('ifs_auto_refill')
         if isinstance(ar, (bool, int)):
             self.auto_refill = bool(ar)
+        led = v.get('ifs_led')
+        if isinstance(led, (bool, int)):
+            self.led_enabled = bool(led)
         rm = v.get('ifs_refill_match')
         if rm in REFILL_MATCHES:
             self.refill_match = rm
@@ -714,6 +925,8 @@ class IFS:
             self.map_mode = mm
         zp = v.get('ifs_zmod_prev')
         self.zmod_prev = zp if zp in MAP_MODES else None
+        self.find_open = v.get('ifs_find_open') is True
+        self.tube_blocked = v.get('ifs_tube_blocked') is True
         self.tuned = {
             'speed': num('ifs_speed'),
             'unload_dist': num('ifs_unload_dist'),
@@ -729,6 +942,7 @@ class IFS:
         if self.retry_timer is not None:
             self.reactor.unregister_timer(self.retry_timer)
             self.retry_timer = None
+        self._led_stop()
         self._close()
     def _open(self):
         fd = os.open(self.serial_port, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
@@ -836,7 +1050,7 @@ class IFS:
         silk_mask = 0
         silk_counts = [0, 0, 0, 0]
         stall_counts = [0, 0, 0, 0]
-        for idx in range(4):
+        for idx in range(UNIT_CHANNELS):
             chan = idx + 1
             sensor_name = "temperature_sensor ifs_spool%d_inlet" % (chan,)
             sensor = self.printer.lookup_object(sensor_name, None)
@@ -846,10 +1060,10 @@ class IFS:
                 if temp < 900.0 or temp > 3100.0:
                     silk_mask |= (1 << idx)
                 silk_counts[idx] = int(temp)
-            buffer_name = "temperature_sensor ifs_spool%d_buffer" % (chan,)
-            buf_sensor = self.printer.lookup_object(buffer_name, None)
-            if buf_sensor is not None:
-                st = buf_sensor.get_status(self.reactor.monotonic())
+            stall_name = "temperature_sensor ifs_spool%d_stall" % (chan,)
+            stall_sensor = self.printer.lookup_object(stall_name, None)
+            if stall_sensor is not None:
+                st = stall_sensor.get_status(self.reactor.monotonic())
                 temp = st.get('temperature', 2048.0)
                 stall_counts[idx] = int(temp)
         self.silk[:UNIT_CHANNELS] = silk_counts
@@ -915,10 +1129,15 @@ class IFS:
                     self._query_status()
                     if not self.is_mcu_mode:
                         self._read_counts()
-                    if self.adopt_pending:
-                        self._adopt_loaded()
+                    adopt = self.adopt_pending
                 except IfsError as e:
                     logging.info("ifs: status poll failed: %s", e)
+                    adopt = False
+            if adopt and not self.gcode.get_mutex().test():
+                # Its save under the G-code mutex (_background_save), taken
+                # before self.mutex as a command takes them; a command
+                # running now: the next poll adopts
+                self._background_save(self._adopt_after_poll)
             self._prefeed_inserted(eventtime)
             self._check_refill(eventtime)
         if self.auto_refill and self._in_print():
@@ -936,12 +1155,22 @@ class IFS:
         if self.zmod_prev is not None and not self._in_print():
             self.reactor.register_callback(self._ready_zmod_restore)
         self.is_ready = True
+        self._led_setup()
         if self.prefeed and (self.is_mcu_mode or self.fd is not None):
             self.reactor.register_callback(self._ready_prefeed)
         self.reactor.register_timer(self._watch_print, self.reactor.NOW)
     def _ready_zmod_restore(self, eventtime):
         if self.zmod_prev is not None and not self._in_print():
             self._zmod_restore()
+    def _background_save(self, func, *args):
+        """Run func (it saves variables) from a timer or callback, not a
+        command: under the G-code mutex, as a command would. SAVE_VARIABLE
+        copies the variables, waits for its file write and reads the file
+        back; a command's SAVE_VARIABLE running in that wait wrote a file
+        without this save, or this one a file without the command's, and
+        one of the two was lost (the Rust port of klippy, stage 7 I0)."""
+        with self.gcode.get_mutex():
+            return func(*args)
     def _watch_print(self, eventtime):
         ps = self.printer.lookup_object('print_stats', None)
         if ps is not None:
@@ -970,6 +1199,9 @@ class IFS:
             self.tool_map = list(self.channels)
         if self.printer.is_shutdown():
             return
+        # Only from the print watch timer and the startup callback
+        self._background_save(self._save_zmod_restore, prev)
+    def _save_zmod_restore(self, prev):
         self._save_variable('ifs_zmod_prev', None)
         self._save_variable('ifs_map_mode', prev)
     def _note_print_state(self, state):
@@ -1019,7 +1251,7 @@ class IFS:
         with no print running or paused, and only while no G-code command
         runs (its mutex, taken before self.mutex as a command does)."""
         if (not self.prefeed or self.busy or self.printer.is_shutdown()
-                or self._printing(eventtime)):
+                or self._printing(eventtime) or self.tube_blocked):
             return
         if not self.is_mcu_mode and self.fd is None:
             return
@@ -1038,26 +1270,52 @@ class IFS:
             return      # a command runs: the flags stay, the next poll tries
         with gcode_mutex:
             self._prefeed_channels(chans)
-    def _runout_off(self):
+    def _runout_off(self, always=False):
         """MCU mode: the feeder moves are toolhead moves, so idle_timeout
         says "Printing" and a strand leaving the toolhead sensor outside a
         swap (a pre-feed's back off, a tuning park) paused the idle printer
-        as a runout (2026-11-05). Switches the toolhead runout off; returns
-        the function that puts it back on, or None if nothing changed."""
-        if not self.is_mcu_mode:
+        as a runout (2026-11-05). always: in both modes, for commands that
+        hold the G-code mutex across a homing, cut or find before their
+        lane moves (IFS_TUNE, IFS_FIND_HEAD_SLOT): idle_timeout says
+        "Printing" there too, and the first park off the sensor left the
+        idle printer paused, under the setup wizard's IFS step as well
+        (2026-11-23). Only outside a print: both refuse during one.
+        Raw feeder moves in MCU mode (IFS_FEED, IFS_RETRACT, IFS_PREFEED)
+        too. Switches the toolhead runout off; returns the function that
+        puts it back on, or None if nothing changed (it was off already).
+        One that starts while an earlier one's switch-on is still waiting
+        (RUNOUT_SETTLE_TIME) takes it over: two tuning or find commands
+        back to back (the setup wizard's IFS step: the find, then
+        IFS_TUNE) had the runout back on in the middle of the second, and
+        its park off the sensor paused the idle printer (the Rust port of
+        klippy, stage 7 I3b)."""
+        if not self.is_mcu_mode and not always:
             return None
         sensor = self.printer.lookup_object(
             'filament_switch_sensor toolhead', None)
         runout = getattr(sensor, 'runout_helper', None)
-        if runout is None or not runout.sensor_enabled:
+        if runout is None:
             return None
+        if self.runout_timer is not None:
+            # Off since an earlier one: its switch-on is this one's now
+            self.reactor.unregister_timer(self.runout_timer)
+            self.runout_timer = None
+        elif not self.runout_holds and not runout.sensor_enabled:
+            return None
+        self.runout_holds += 1
         runout.sensor_enabled = False
         def restore():
+            self.runout_holds -= 1
+            if self.runout_holds:
+                return
             # Back on once the sensor has polled the empty toolhead and
             # idle_timeout has seen the moves end
             def runout_on(eventtime):
+                self.reactor.unregister_timer(self.runout_timer)
+                self.runout_timer = None
                 runout.sensor_enabled = True
-            self.reactor.register_callback(
+                return self.reactor.NEVER
+            self.runout_timer = self.reactor.register_timer(
                 runout_on, self.reactor.monotonic() + RUNOUT_SETTLE_TIME)
         return restore
     def _prefeed_channels(self, chans):
@@ -1076,6 +1334,15 @@ class IFS:
                             self._clear_inserted(chan)
                         else:
                             self._prefeed_channel(chan)
+                            if self.error and self.error_channel in (0,
+                                                                     chan):
+                                # The slot an operation failed on (a strand
+                                # that came out during tuning) feeds again:
+                                # no stale error or driver_error on screen
+                                logging.info("ifs: pre-feed channel %d "
+                                             "worked: error cleared (%s)",
+                                             chan, self.error)
+                                self._clear_error()
                     except (IfsError, self.gcode.error) as e:
                         logging.info("ifs: pre-feed channel %d failed: %s",
                                      chan, e)
@@ -1091,8 +1358,23 @@ class IFS:
                                 self._request("F15")
                             except IfsError:
                                 pass
+                            # As in MCU mode: the inserted flag cleared
+                            # (F15 leaves it; only F23 clears it), so the
+                            # next poll doesn't pre-feed it again (IFS_STOP
+                            # ended it for good)
+                            try:
+                                self._clear_inserted(chan)
+                            except IfsError as e2:
+                                logging.info("ifs: pre-feed channel %d: "
+                                             "flag not cleared: %s", chan, e2)
                         break
-                self._query_status()
+                try:
+                    self._query_status()
+                except IfsError as e:
+                    # The link gone (a hang-up during the feed): from the
+                    # status timer this must not stop Klipper
+                    logging.info("ifs: status after the pre-feed failed: %s",
+                                 e)
         finally:
             if restore is not None:
                 restore()
@@ -1164,6 +1446,8 @@ class IFS:
             'version': self.version,
             'busy': self.busy,
             'channel': self.channel,
+            # How the slot in the nozzle is known (LOADED_SOURCES, "")
+            'loaded_source': self.channel_source,
             'state': st.get('FFS_state'),
             'selected': selected,
             'inserted': [bool(inserted >> (c - 1) & 1) for c in self.channels],
@@ -1193,6 +1477,11 @@ class IFS:
             'refill_backups': self._refill_backups(),
             'refill_notice': self.refill_notice,
             'tool_map': {str(t): self.tool_map[t] for t in self.tools},
+            # IFS_FIND_HEAD_SLOT (not part of FX's contract): the last
+            # outcome (FIND_RESULTS, "" none), its slot, a blocked tube
+            'find_result': self.find_result,
+            'head_found': self.head_found,
+            'tube_blocked': self.tube_blocked,
             # Swap tuning (not part of FX's contract): tuned values, None
             # where the [ifs] defaults apply; progress while IFS_TUNE runs
             'tune': {
@@ -1217,8 +1506,21 @@ class IFS:
         return self.material_temps.get(m['type']) if m['type'] else None
     def _slot_status(self, chan):
         m = self.materials[chan - 1]
-        return {'type': m['type'], 'color': m['color'],
-                'temp': self._slot_temp(chan)}
+        st = {'type': m['type'], 'color': m['color'],
+              'temp': self._slot_temp(chan)}
+        st.update((f, m.get(f)) for f in SPOOL_FIELDS)
+        return st
+    def _slot_spool_text(self, st):
+        """The spool details of a _slot_status for a reply, "" none."""
+        parts = []
+        if st['spool_id'] is not None:
+            parts.append("spool %d" % (st['spool_id'],))
+        parts.extend(st[f] for f in ('vendor', 'name') if st[f])
+        if st['filament_id']:
+            parts.append("[%s]" % (st['filament_id'],))
+        if st['bed_temp']:
+            parts.append("bed %dC" % (st['bed_temp'],))
+        return (" " + " ".join(parts)) if parts else ""
     def materials_status(self):
         return {
             'available': True,
@@ -1293,24 +1595,72 @@ class IFS:
         self._track("selecting", "selecting", chan)
         self._command("F24 C%d" % (chan,))
         self._wait_ready(self.select_timeout, "select channel %d" % (chan,))
+    def _head_switch(self):
+        """head_sensor as a Klipper filament sensor object (one whose status
+        has filament_detected, e.g. "filament_switch_sensor toolhead"): its
+        filament_detected, else None (head_sensor is a query_adc name)."""
+        obj = self.printer.lookup_object(self.head_sensor, None)
+        if obj is None or not hasattr(obj, 'get_status'):
+            return None
+        status = obj.get_status(self.reactor.monotonic())
+        if 'filament_detected' not in status:
+            return None
+        return bool(status['filament_detected'])
     def _head_has_filament(self):
         if self.head_sensor is None:
             return None
+        switch = self._head_switch()
+        if switch is not None:
+            return switch
         qa = self.printer.lookup_object('query_adc', None)
         adc = qa.adc.get(self.head_sensor) if qa is not None else None
         if adc is None:
-            raise IfsError("head_sensor '%s' is not a query_adc object" % (
-                self.head_sensor,), fault=False)
+            raise IfsError("head_sensor '%s' is neither a query_adc name nor "
+                           "a filament sensor" % (self.head_sensor,),
+                           fault=False)
         value = adc.get_last_value()[1]
         return value <= self.head_below or value >= self.head_above
+    def head_state(self):
+        """The toolhead sensor for callers that must not guess (the setup
+        wizard, IFS_FIND_HEAD_SLOT): True / False, None when there is no
+        head_sensor or it has not reported yet."""
+        if self.head_sensor is None:
+            return None
+        switch = self._head_switch()
+        if switch is not None:
+            return switch
+        qa = self.printer.lookup_object('query_adc', None)
+        adc = qa.adc.get(self.head_sensor) if qa is not None else None
+        if adc is None:
+            return None
+        t, value = adc.get_last_value()
+        if not t:
+            return None
+        return value <= self.head_below or value >= self.head_above
+    def _adopt_after_poll(self):
+        with self.mutex:
+            if self.adopt_pending and not self.busy:
+                self._adopt_loaded()
     def _adopt_loaded(self):
         """First status after startup, with no ifs_loaded saved (a lane
         loaded under zMod leaves it unset, issue #13): when the IFS has a
         lane selected with a spool in it and the head sensor sees filament,
-        that lane is in the nozzle. Record it as Kiln's loaded channel."""
+        that lane is probably in the nozzle. Recorded as loaded, but as a
+        guess (loaded_source "adopted", saved): the selected lane is only
+        the last one the IFS moved (stock, zMod, or an unload of Kiln's own
+        that failed), not proof. The first unload of it checks it (_unload:
+        pulling it must clear the toolhead sensor, else nothing is recorded
+        and the error says so), a print starting with that slot loads it
+        again (_tool_change), IFS_FIND_HEAD_SLOT and the setup wizard find
+        the slot instead of trusting it."""
         self.adopt_pending = False
         chan = self.last_status.get('chan', 0)
         if self.channel or not chan:
+            return
+        if self.find_open or self.tube_blocked:
+            # The selection is the last lane IFS_FIND_HEAD_SLOT tried
+            logging.info("ifs: no lane adopted at startup: a find of the "
+                         "toolhead's slot did not finish")
             return
         if chan not in self._mask(self.last_status.get('silk_state')):
             return
@@ -1322,10 +1672,12 @@ class IFS:
         if head:
             logging.info("ifs: adopted channel %d (filament at the toolhead "
                          "at startup)", chan)
-            self._set_channel(chan)
-            self.gcode.respond_info("IFS: slot %d is in the nozzle (loaded "
-                                    "before startup), recorded as loaded"
-                                    % (chan,))
+            self._set_channel(chan, "adopted")
+            self.gcode.respond_info(
+                "IFS: slot %d recorded as loaded, a guess: filament at the "
+                "toolhead at startup and the IFS points at slot %d. Its "
+                "first unload checks it; IFS_FIND_HEAD_SLOT finds the slot "
+                "for sure" % (chan, chan))
 
     def _wait_loaded(self, chan):
         """Wait for a load to reach the toolhead, then send F112 to stop
@@ -1350,12 +1702,26 @@ class IFS:
             if now >= end:
                 raise self._timeout_error(what, st)
             self.reactor.pause(now + self.poll_interval)
-        # Stop the feed. The IFS refuses only while a fault is latched.
-        reply = self._request("F112")
-        if "yes" not in reply:
-            raise IfsError("F112 refused: %s" % (reply,))
+        # Stop the feed. The IFS refuses only while a fault is latched
+        # ("F112 ok. error."). 3.0.7 answers "F112 ok. yes.", 3.0.6 only
+        # "F112 ok." (issue #72), so only a refusal counts as one.
+        self._command("F112")
         return self._wait_ready(self.select_timeout, what)
+    NO_HEAD_MCU = ("on Klipper firmware the IFS can't load without the "
+                   "toolhead sensor (head_sensor in [ifs], set in ifs.cfg): "
+                   "nothing else stops the feeder at the toolhead")
+    def _refuse_no_head_mcu(self, gcmd):
+        """MCU mode without head_sensor: refuse a load before anything
+        moves. Only the toolhead sensor stops the feeder (no stall
+        detection), so every attempt ran to the length limit and failed.
+        ifs.cfg always sets head_sensor on the AD5X; a config without it
+        gets this error instead (the Rust port of klippy, stage 7 I3a)."""
+        if self.is_mcu_mode and self.head_sensor is None:
+            raise gcmd.error("IFS: " + self.NO_HEAD_MCU)
     def _load(self, chan, length, speed):
+        if self.is_mcu_mode and self.head_sensor is None:
+            raise IfsError("load channel %d: %s" % (chan, self.NO_HEAD_MCU),
+                           fault=False)
         if self._head_has_filament():
             # Not stock: loading into a toolhead that still holds filament
             # would end at once (the sensor already reads present) or jam.
@@ -1371,16 +1737,12 @@ class IFS:
                         return self.last_status
                     if not self._feed_until_head(chan, length, speed,
                                                  "load channel %d" % (chan,)):
-                        # Nothing stops the feeder but the length limit: no
-                        # stall detection on the feeder (its TMC2209 has no
-                        # StallGuard set up), so without the toolhead sensor
-                        # the load always runs the full length
+                        # Nothing else stops the feeder: no stall detection
+                        # on it (its TMC2209 has no StallGuard set up), so a
+                        # strand the sensor never sees runs the full length
                         raise IfsError(
                             "load channel %d: no filament at the toolhead after"
-                            " %g mm (length limit%s)" % (
-                                chan, length,
-                                "; no head_sensor to stop it"
-                                if self.head_sensor is None else ""))
+                            " %g mm (length limit)" % (chan, length))
                     return self.last_status
                 except IfsError as e:
                     if attempt >= self.load_retries:
@@ -1447,9 +1809,7 @@ class IFS:
             now = self.reactor.monotonic()
             self.last_feed = min(length, (now - start) * speed / 60.)
             if self._head_has_filament():
-                reply = self._request("F112")
-                if "yes" not in reply:
-                    raise IfsError("F112 refused: %s" % (reply,))
+                self._command("F112")
                 self._wait_ready(self.select_timeout, what)
                 return True
             if now >= next_query:
@@ -1552,9 +1912,11 @@ class IFS:
                 "MANUAL_STEPPER STEPPER=%s ENABLE=0" % (self.feeder_name,))
             raise
         return moved
-    def _retract_until_clear(self, chan, length, speed, what, extrude=False):
+    def _retract_until_clear(self, chan, length, speed, what, extrude=False,
+                             must_clear=True):
         """F11 a lane until the head sensor clears (then F112). Returns the
-        mm retracted (time x speed); raises if the sensor never clears.
+        mm retracted (time x speed); raises if the sensor never clears
+        (must_clear=False: returns None instead, for IFS_FIND_HEAD_SLOT).
         MCU mode: the mm retracted when it cleared (the queued moves pull
         a little further). EXTRUDE: the extruder retracts with it."""
         self._track("unloading", "unloading", chan)
@@ -1564,7 +1926,10 @@ class IFS:
                 -length, speed, lambda: self._head_has_filament() is False,
                 what, self.unload_timeout, extrude)
             if not clear and self._head_has_filament():
-                raise IfsError("%s: filament still in the toolhead" % (what,))
+                if not must_clear:
+                    return None
+                raise HeadNotClear("%s: filament still in the toolhead"
+                                   % (what,))
             return self.mcu_stop_at if clear else moved
         self._unload_start(chan, length, speed)
         end = start + self.unload_timeout
@@ -1583,8 +1948,10 @@ class IFS:
                         what, st.get('stall_state', 0)))
                 if st['FFS_state'] == STATE_READY and now > start:
                     if self._head_has_filament():
-                        raise IfsError("%s: filament still in the toolhead"
-                                       % (what,))
+                        if not must_clear:
+                            return None
+                        raise HeadNotClear(
+                            "%s: filament still in the toolhead" % (what,))
                     return length
                 if now >= end:
                     raise self._timeout_error(what, st)
@@ -1633,6 +2000,17 @@ class IFS:
             return
         self._command("F39 C%d" % (chan,))
         self._wait_ready(self.release_timeout, "release channel %d" % (chan,))
+    def _release_after_error(self, chan):
+        """Release a lane after a failed operation (the caller logs a
+        failure). Stock firmware: a fault stays latched until F15, and
+        until then the IFS refuses F39 ("FFS not ready"), so the lane stayed
+        clamped (the Rust port of klippy, stage 7 I3b): F15 first, as the
+        reset after the error would send anyway."""
+        if not self.is_mcu_mode:
+            self._request("F15")
+            self._wait_ready(self.select_timeout,
+                             "release channel %d" % (chan,))
+        self._release(chan)
     def _clear_inserted(self, chan):
         if self.is_mcu_mode:
             self.mcu_inserted &= ~(1 << (chan - 1))
@@ -1717,9 +2095,13 @@ class IFS:
                            RETRACT=0 if mcu else 1)
         cleared = None
         if self.head_sensor is not None:
-            cleared = self._retract_until_clear(chan, length,
-                                                self.unload_speed, what,
-                                                extrude=mcu)
+            try:
+                cleared = self._retract_until_clear(chan, length,
+                                                    self.unload_speed, what,
+                                                    extrude=mcu)
+            except HeadNotClear as e:
+                self._adopted_disproved(chan, e)
+                raise
         else:
             self._unload_start(chan, length, self.unload_speed, extrude=mcu)
         toolhead.wait_moves()
@@ -1800,14 +2182,60 @@ class IFS:
                                self.prefeed_speed)
         self._clear_inserted(chan)
         self._release(chan)
-    def _set_channel(self, chan):
+    def _adopted_disproved(self, chan, err):
+        """An unload of a slot only adopted at startup pulled its lane the
+        whole unload length and the toolhead sensor still sees filament:
+        the filament there is another slot's. Nothing is recorded as loaded
+        then (a load refuses while the toolhead is full, a find or the user
+        names the slot), and the error says why. A slot Kiln loaded keeps
+        its record after the same failure (a strand that didn't cut or
+        sticks)."""
+        if self.channel != chan or self.channel_source != "adopted":
+            return
+        logging.info("ifs: adopted channel %d is not in the toolhead (its "
+                     "unload left the sensor full): dropped", chan)
+        self._set_channel(0)
+        err.args = ("%s; slot %d was only a guess from startup (the IFS "
+                    "pointed at it), and pulling it back did not clear the "
+                    "toolhead: the filament there is from another slot. "
+                    "Nothing is recorded as loaded now: IFS_FIND_HEAD_SLOT "
+                    "finds the slot, or IFS_SET_CHANNEL CHANNEL=n names it"
+                    % (err.args[0], chan),)
+    def _set_channel(self, chan, source="kiln"):
         # ifs_loaded: the lane in the nozzle, 0 = none (FX's variable, read
         # by HelixScreen). Written once a load or unload has succeeded.
+        # source: LOADED_SOURCES (printer.ifs.loaded_source); a guess or a
+        # user's word is saved before the channel, a load of Kiln's own
+        # after it: a power cut between the two leaves the slot marked a
+        # guess, never a guess marked as Kiln's. With nothing loaded the
+        # saved source is left as it is (read only with a channel)
+        source = source if chan else ""
+        keep = source if source in SAVED_SOURCES else None
+        if keep is not None and keep != self.saved_source:
+            self.saved_source = keep
+            self._save_variable('ifs_loaded_source', keep)
         self.channel = chan
+        self.channel_source = source
         self._save_variable('ifs_loaded', chan)
+        if chan and keep != self.saved_source:
+            self.saved_source = keep
+            self._save_variable('ifs_loaded_source', keep)
+        self._close_find(tube=not chan)
         # For plugins (docs/plugin-api.md): the slot now in the nozzle
         self.printer.send_event("ifs:loaded", chan)
         self._refill_check_backup(chan)
+    def _close_find(self, tube=True):
+        """The toolhead's slot is known again (a load, an unload,
+        IFS_SET_CHANNEL): no open find. TUBE: nothing blocks the tube
+        either (only with nothing loaded: the strand pulled back out of the
+        tube, or out by hand)."""
+        if self.find_open:
+            self.find_open = False
+            self._save_variable('ifs_find_open', None)
+        if tube and self.tube_blocked:
+            self.tube_blocked = False
+            self.tube_slot = 0
+            self._save_variable('ifs_tube_blocked', None)
     def _flush_volume(self, old, new):
         """Flush volume for a change from channel old to new, or None if
         either colour is unknown."""
@@ -1851,10 +2279,14 @@ class IFS:
         waiting for queued moves (for commands that don't move the toolhead
         and must work at any time: stop, reset). op= (OPERATIONS) and
         target= (its slot) are printer.ifs operation/target_channel while it
-        runs; without op it is no operation (a query, a raw command)."""
+        runs; without op it is no operation (a query, a raw command).
+        keep_stop=True: a stop already requested counts (the second _run
+        of one command: a stop during its first one ends it too).
+        home=True: G28 first, inside the operation (_require_homed)."""
         # A stop pressed while the queued moves of an earlier command run
         # counts for this one: the flag is cleared before the wait, not after
-        self.stop_requested = False
+        if not kw.get('keep_stop'):
+            self.stop_requested = False
         if kw.get('wait', True):
             toolhead = self.printer.lookup_object('toolhead')
             toolhead.wait_moves()
@@ -1866,6 +2298,8 @@ class IFS:
             self._end_operation()
             self.operation, self.target_channel = op, kw.get('target', 0)
         try:
+            if kw.get('home'):
+                self._home_printer()
             with self.mutex:
                 try:
                     result = func(*args)
@@ -1884,12 +2318,32 @@ class IFS:
                     if reset:
                         msg += " (reset failed: %s)" % (reset,)
                     raise self.gcode.error(msg)
+                except Exception:
+                    # A G-code error inside (a cold extrude after an abort
+                    # held the heater off, a template's command): the same
+                    # clean-up, so the runout sensor and the G-code state
+                    # come back (abort_gcode) and the IFS stops
+                    self._reset_after_error()
+                    self._abort_swap()
+                    raise
                 self._clear_error()
                 return result
         finally:
             if op:
                 self._end_operation()
             self.busy = False
+    def _run_runout_off(self, func, *args, **kw):
+        """_run with the toolhead runout off in MCU mode (_runout_off): the
+        feeder's moves are toolhead moves, so idle_timeout says "Printing",
+        and a strand leaving the toolhead sensor (a feed's slip back, a
+        retract, a pre-feed's back off) paused the idle printer (the Rust
+        port of klippy, stage 7 I1/I3a)."""
+        restore = self._runout_off()
+        try:
+            return self._run(func, *args, **kw)
+        finally:
+            if restore is not None:
+                restore()
     def _clear_error(self):
         # A success, IFS_RESET or IFS_RESET_DRIVER: no error, no driver_error
         self.error = None
@@ -1912,15 +2366,44 @@ class IFS:
         except (IfsError, self.gcode.error) as e:
             logging.info("ifs: reset after an error failed: %s", e)
             return str(e)
-    def _require_homed(self):
+    def _homed(self):
         toolhead = self.printer.lookup_object('toolhead')
         status = toolhead.get_status(self.reactor.monotonic())
-        if not all(a in status.get('homed_axes', '') for a in "xyz"):
-            raise self.gcode.error("IFS: home the printer first (G28)")
-    def _heat(self, gcmd, chans):
+        return all(a in status.get('homed_axes', '') for a in "xyz")
+    def _print_holds_printer(self):
+        ps = self.printer.lookup_object('print_stats', None)
+        return ps is not None and ps.get_status(
+            self.reactor.monotonic()).get('state') in ("printing", "paused")
+    def _require_homed(self, gcmd):
+        """Before an operation that cuts or moves the extruder: whether it
+        homes first (pass it to _run as home=). Homed: no. Not homed:
+        HOME=1 (the touch screen, UNLOAD_FILAMENT) on an idle printer: yes,
+        G28 at the start of the operation (_home_printer). Without HOME=1
+        (a command typed in the console: no motion it didn't ask for), and
+        always during a print or a pause: the error, nothing moves."""
+        if self._homed():
+            return False
+        if not gcmd.get_int('HOME', 0, minval=0, maxval=1):
+            raise gcmd.error("IFS: home the printer first (G28)")
+        if self._print_holds_printer():
+            raise gcmd.error("IFS: home the printer first (G28); it is not "
+                             "homed by itself during a print or a pause")
+        return True
+    def _home_printer(self):
+        """G28 at the start of an operation (home=True): printer.ifs phase
+        homing_printer while it runs, so the screen can say so."""
+        self.gcode.respond_info("IFS: homing first (G28)")
+        self._track("homing_printer")
+        self.gcode.run_script_from_command("G28")
+        self._track("")
+        if not self._homed():
+            raise self.gcode.error("IFS: homing did not home x, y and z")
+    def _heat(self, gcmd, chans, fallback=None):
         """Make the nozzle hot enough to move filament. With TEMP= heat to
         that; otherwise only when the target is below min_extrude_temp
         (idle): to the hottest slot material of chans, else default_temp.
+        fallback: when a slot of chans has no material, at least this
+        (IFS_FIND_HEAD_SLOT: any of them may be the one in the nozzle).
         Only sets the target (M104): the operation waits for it
         (_ensure_hot) just before its first extruder move, so the nozzle
         heats while the IFS selects and feeds (not stock: stock waits
@@ -1933,10 +2416,23 @@ class IFS:
         temp = gcmd.get_float('TEMP', None, minval=0., maxval=350.)
         if temp is None:
             if target >= heater.min_extrude_temp:
+                # Set (a print, an M104 just before), so no new target. Still
+                # below min_extrude_temp (the setup wizard's Z offset step
+                # started while heating): the first extruder move waits for
+                # it, or it was refused "Extrude below minimum temp" (the
+                # Rust port of klippy, stage 7 S)
+                now = self.reactor.monotonic()
+                if heater.get_status(now)['temperature'] \
+                        < heater.min_extrude_temp:
+                    gcmd.respond_info("IFS: waiting for the nozzle to reach "
+                                      "%.0f" % (target,))
+                    self.heat_wait = target
                 return None
             temps = [self._slot_temp(c) for c in chans if c]
-            temps = [t for t in temps if t]
-            temp = max(temps) if temps else self.default_temp
+            known = [t for t in temps if t]
+            if fallback is not None and len(known) < len(temps):
+                known.append(fallback)
+            temp = max(known) if known else self.default_temp
         gcmd.respond_info("IFS: heating the nozzle to %.0f" % (temp,))
         self.gcode.run_script_from_command("M104 S%g" % (temp,))
         self.heat_wait = temp
@@ -1954,10 +2450,44 @@ class IFS:
             self.gcode.run_script_from_command("M104 S%g" % (target,))
     def _with_heat(self, gcmd, chans, func, *args, **kw):
         restore = self._heat(gcmd, chans)
+        self.unload_strand = 0
         try:
             self._run(func, *args, **kw)
+        except self.gcode.error as e:
+            note = self._unload_left_in_tube()
+            if note:
+                raise gcmd.error("%s; %s" % (e, note))
+            raise
         finally:
+            self.unload_strand = 0
             self._restore_heat(restore)
+    def _unload_left_in_tube(self):
+        """After a failed or stopped unload (IFS_UNLOAD, IFS_EJECT, a
+        swap's first half; the IFS reset by then): when the cut and unload
+        had started and the toolhead sensor now reads empty, the slot's
+        strand has left the toolhead but may not have been pulled all the
+        way back: the next swap would see an empty toolhead, skip its
+        unload and feed into it. Nothing is loaded now, and the tube is
+        blocked as after IFS_FIND_HEAD_SLOT's "tube". The toolhead still
+        full (or no sensor): the slot stays recorded. Returns the note for
+        the error ("" none)."""
+        chan, self.unload_strand = self.unload_strand, 0
+        if not chan or self.tube_blocked or self.channel != chan:
+            return ""
+        if self.find_settle:
+            # A fresh reading, after the moves the reset ended
+            self.reactor.pause(self.reactor.monotonic() + self.find_settle)
+        if self.head_state() is not False:
+            return ""
+        self._set_channel(0)
+        self.tube_blocked, self.tube_slot = True, chan
+        self._save_variable('ifs_tube_blocked', True)
+        logging.info("ifs: unload of slot %d failed with the toolhead "
+                     "empty: tube blocked", chan)
+        return ("the toolhead sensor is clear now: slot %d's strand may "
+                "still sit in the tube above it. IFS_FIND_HEAD_SLOT SLOT=%d "
+                "pulls it back; pulled out by hand: IFS_SET_CHANNEL "
+                "CHANNEL=0" % (chan, chan))
     def _get_channel(self, gcmd, name='CHANNEL'):
         return gcmd.get_int(name, minval=self.channels[0],
                             maxval=self.channels[-1])
@@ -2002,6 +2532,7 @@ class IFS:
     cmd_IFS_FEED_help = "Feed a channel toward the toolhead (raw IFS move)"
     def cmd_IFS_FEED(self, gcmd):
         chan = self._get_channel(gcmd)
+        self._refuse_no_head_mcu(gcmd)
         length = gcmd.get_float('LENGTH', self.load_length, above=0.)
         speed = gcmd.get_float('SPEED', self.load_speed, above=0.)
         def feed():
@@ -2010,7 +2541,7 @@ class IFS:
                 # serial link F10 names the slot)
                 self._select(chan)
             return self._load(chan, length, speed)
-        self._run(feed, op="feed", target=chan)
+        self._run_runout_off(feed, op="feed", target=chan)
     cmd_IFS_RETRACT_help = "Retract a channel and wait for the IFS (raw move)"
     def cmd_IFS_RETRACT(self, gcmd):
         chan = self._get_channel(gcmd)
@@ -2021,7 +2552,7 @@ class IFS:
                 self._select(chan)      # as IFS_FEED
             self._unload_start(chan, length, speed)
             self._wait_ready(self.unload_timeout, "retract channel %d" % chan)
-        self._run(retract, op="retract", target=chan)
+        self._run_runout_off(retract, op="retract", target=chan)
     cmd_IFS_RELEASE_help = "Release a channel's filament path"
     def cmd_IFS_RELEASE(self, gcmd):
         chan = self._get_channel(gcmd)
@@ -2083,8 +2614,28 @@ class IFS:
             motors[motor], cur)))
     cmd_IFS_SET_CHANNEL_help = "Tell the module which channel is loaded"
     def cmd_IFS_SET_CHANNEL(self, gcmd):
-        self._set_channel(gcmd.get_int('CHANNEL', minval=0,
-                                       maxval=self.channels[-1]))
+        # CHANNEL=0 also ends a blocked tube (IFS_FIND_HEAD_SLOT): the user
+        # pulled the strand out by hand. A slot can't be loaded then: the
+        # strand would still sit in the tube for the next swap to feed into
+        chan = gcmd.get_int('CHANNEL', minval=0, maxval=self.channels[-1])
+        if chan:
+            self._refuse_blocked(gcmd)
+        self._set_channel(chan, "user")
+    def _refuse_blocked(self, gcmd):
+        if not self.tube_blocked:
+            return
+        if self.tube_slot:
+            raise gcmd.error(
+                "IFS: slot %d's filament sits in the tube above the toolhead "
+                "sensor (an unload or find that did not finish): "
+                "IFS_FIND_HEAD_SLOT SLOT=%d pulls it back; pulled out by "
+                "hand: IFS_SET_CHANNEL CHANNEL=0"
+                % (self.tube_slot, self.tube_slot))
+        raise gcmd.error(
+            "IFS: filament from an unknown slot sits in the tube above "
+            "the toolhead sensor: IFS_FIND_HEAD_SLOT SLOT=n (the slot it "
+            "is from) pulls it back; pulled out by hand: IFS_SET_CHANNEL "
+            "CHANNEL=0")
     # Slot materials
     cmd_IFS_SET_COLOR_help = "Set a channel's spool colour (#RRGGBB)"
     def cmd_IFS_SET_COLOR(self, gcmd):
@@ -2095,19 +2646,26 @@ class IFS:
         self.materials[chan - 1]['color'] = format_color(color)
         self._save_materials()
     cmd_IFS_SET_MATERIAL_help = ("Set a slot's material: SLOT= TYPE= COLOR= "
-                                 "(bare hex) TEMP=; absent = keep, "
-                                 "empty = clear")
+                                 "(bare hex) TEMP= SPOOL_ID= VENDOR= NAME= "
+                                 "FILAMENT_ID= BED_TEMP=; absent = keep, "
+                                 "empty = clear, a new TYPE clears the "
+                                 "spool's; text with spaces or # in "
+                                 "double quotes")
     def cmd_IFS_SET_MATERIAL(self, gcmd):
         slot = self._get_channel(gcmd, 'SLOT')
         mtype = gcmd.get('TYPE', None)
         color = gcmd.get('COLOR', None)
         temp = gcmd.get('TEMP', None)
-        if mtype is None and color is None and temp is None:
-            raise gcmd.error("IFS_SET_MATERIAL needs TYPE=, COLOR= or TEMP=")
+        spool = {f: gcmd.get(f.upper(), None) for f in SPOOL_FIELDS}
+        if mtype is None and color is None and temp is None and all(
+                v is None for v in spool.values()):
+            raise gcmd.error("IFS_SET_MATERIAL needs TYPE=, COLOR=, TEMP=, "
+                             "SPOOL_ID=, VENDOR=, NAME=, FILAMENT_ID= or "
+                             "BED_TEMP=")
         m = dict(self.materials[slot - 1])
         if mtype is not None:
             try:
-                m['type'] = parse_material(mtype)
+                set_material_type(m, parse_material(mtype))
             except ValueError:
                 raise gcmd.error("IFS_SET_MATERIAL: bad TYPE '%s'" % (mtype,))
         if color is not None:
@@ -2123,20 +2681,44 @@ class IFS:
             if t and not 150. <= t <= 350.:
                 raise gcmd.error("IFS_SET_MATERIAL: TEMP must be 150-350")
             m['temp'] = t or None
+        # The spool's details (1.12): stored as sent, empty = clear; given
+        # with a new TYPE, set after the type change cleared them
+        for f, parse, what in (
+                ('spool_id', parse_spool_id,
+                 "must be a whole number from 1, no leading zeros"),
+                ('vendor', parse_slot_text, None),
+                ('name', parse_slot_text, None),
+                ('filament_id', parse_slot_text, None),
+                ('bed_temp', parse_bed_temp,
+                 "must be 0-%d (whole degrees or a plain decimal, 0 "
+                 "clears)" % (BED_TEMP_MAX,))):
+            v = spool[f]
+            if v is None:
+                continue
+            try:
+                m[f] = parse(v)
+            except ValueError:
+                raise gcmd.error("IFS_SET_MATERIAL: %s %s" % (
+                    f.upper(), what or "must be at most %d printable "
+                    "characters, without \" ' \\ ; or %% (text with "
+                    "spaces or # goes in double quotes)"
+                    % (SPOOL_TEXT_MAX,)))
         self.materials[slot - 1] = m
         self._save_materials()
         st = self._slot_status(slot)
-        gcmd.respond_info("IFS: slot %d: %s %s%s" % (
+        gcmd.respond_info("IFS: slot %d: %s %s%s%s" % (
             slot, st['type'] or "(no type)", st['color'] or "(no colour)",
-            " %.0fC" % st['temp'] if st['temp'] else ""))
+            " %.0fC" % st['temp'] if st['temp'] else "",
+            self._slot_spool_text(st)))
     cmd_IFS_MATERIALS_help = "Report each slot's material"
     def cmd_IFS_MATERIALS(self, gcmd):
         lines = []
         for c in self.channels:
             st = self._slot_status(c)
-            lines.append("slot %d: %s %s%s%s" % (
+            lines.append("slot %d: %s %s%s%s%s" % (
                 c, st['type'] or "-", st['color'] or "-",
                 " %.0fC" % st['temp'] if st['temp'] else "",
+                self._slot_spool_text(st),
                 " (loaded)" if c == self.channel else ""))
         gcmd.respond_info("\n".join(lines))
     # Auto-refill
@@ -2283,6 +2865,98 @@ class IFS:
                               " (tolerance %.0f)" % self.refill_color_tolerance
                               if self.refill_match == "similar" else "",
                               " ".join(pairs) or "none"))
+    # Status light (MCU mode)
+    def _led_setup(self):
+        """At klippy:ready: find the status light's pins (MCU mode only;
+        the stock firmware drives its own) and start updating them."""
+        self.led_pins = None
+        if not self.is_mcu_mode:
+            return
+        pins = [self.printer.lookup_object(n, None)
+                for n in (LED_RED, LED_GREEN)]
+        if any(p is None or not hasattr(p, 'gcrq') for p in pins):
+            logging.info("ifs: no status light pins (%s, %s)",
+                         LED_RED, LED_GREEN)
+            return
+        # Both start off (value: 0); the timer's first update shows the
+        # state. From a klippy:ready handler: nothing sent here.
+        self.led_pins = pins
+        self.led_sent = [0., 0.]
+        if self.led_enabled:
+            self._led_start()
+    def _led_start(self):
+        if self.led_pins is not None and self.led_timer is None:
+            self.led_timer = self.reactor.register_timer(
+                self._led_event, self.reactor.monotonic() + LED_INTERVAL)
+    def _led_stop(self):
+        if self.led_timer is not None:
+            self.reactor.unregister_timer(self.led_timer)
+            self.led_timer = None
+    def _led_state(self):
+        """(red, green) for the status light now, from the module's own
+        state: off before ready or when switched off (IFS_LED ENABLE=0),
+        green blinking while busy, red while printer.ifs.error is set (or
+        a strand blocks the tube) until a success or IFS_RESET clears it,
+        off while the screen sleeps (IFS_LED SLEEP=1) and no print runs,
+        else green."""
+        if not self.led_enabled or not self.is_ready:
+            return 0., 0.
+        if self.busy or self.refill_busy:
+            return 0., 1. if self.led_blink else 0.
+        if self.error or self.tube_blocked:
+            return 1., 0.
+        if self.led_sleep and not self._print_holds_printer():
+            return 0., 0.
+        return 0., 1.
+    def _led_show(self):
+        """Send the state to the pins that differ from the last send.
+        output_pin's request queue (as SET_PIN TEMPLATE= uses from its
+        timer): safe from a reactor timer, no G-code."""
+        if self.led_pins is None or self.printer.is_shutdown():
+            return
+        for i, value in enumerate(self._led_state()):
+            if self.led_sent[i] == value:
+                continue
+            try:
+                self.led_pins[i].gcrq.send_async_request(value)
+            except Exception:
+                logging.exception("ifs: status light update failed")
+                return
+            self.led_sent[i] = value
+    def _led_event(self, eventtime):
+        if self.printer.is_shutdown():
+            self.led_timer = None
+            return self.reactor.NEVER
+        self.led_blink = not self.led_blink
+        self._led_show()
+        return eventtime + LED_INTERVAL
+    cmd_IFS_LED_help = ("IFS status light (IFS on Klipper firmware): green "
+                        "ready, blinking busy, red on a problem: [ENABLE=0|1] "
+                        "[SLEEP=0|1]")
+    def cmd_IFS_LED(self, gcmd):
+        enable = gcmd.get_int('ENABLE', None, minval=0, maxval=1)
+        sleep = gcmd.get_int('SLEEP', None, minval=0, maxval=1)
+        if sleep is not None:
+            # The screen went to sleep or woke up: the next update follows
+            self.led_sleep = bool(sleep)
+            self._led_show()
+        if enable is not None:
+            self.led_enabled = bool(enable)
+            self._save_variable('ifs_led', self.led_enabled)
+            if self.led_enabled:
+                self._led_start()
+            else:
+                self._led_stop()
+            self._led_show()
+        if not self.is_mcu_mode:
+            note = " (it works with the IFS on Klipper firmware only)"
+        elif self.led_pins is None:
+            note = " (no status light pins in the config)"
+        else:
+            note = ""
+        gcmd.respond_info("IFS: status light %s, screen %s%s" % (
+            "on" if self.led_enabled else "off",
+            "asleep" if self.led_sleep else "awake", note))
     # Tool map (per print, as FX)
     cmd_IFS_MAP_TOOL_help = ("Aim a slicer tool at a slot for this print: "
                              "TOOL= SLOT=, or RESET=1")
@@ -2295,6 +2969,13 @@ class IFS:
         tool = gcmd.get_int('TOOL', minval=self.tools[0],
                             maxval=self.tools[-1])
         slot = self._get_channel(gcmd, 'SLOT')
+        if slot == tool + 1:
+            # A tool's own slot is the reset map, as a print's end leaves
+            # it: no filament check. HelixScreen maps each tool back to
+            # its own slot when a print ends, empty slots included (issue #104).
+            self.tool_map[tool] = slot
+            gcmd.respond_info("IFS: T%d -> slot %d" % (tool, slot))
+            return
         if 'silk_state' not in self.last_status:
             raise gcmd.error("IFS_MAP_TOOL: no IFS reading yet, can't check "
                              "slot %d for filament" % (slot,))
@@ -2304,8 +2985,10 @@ class IFS:
         gcmd.respond_info("IFS: T%d -> slot %d" % (tool, slot))
     @staticmethod
     def _parse_file_filaments(path, size):
-        """(types, colours) per tool from the first and last
-        FILAMENT_SCAN_BYTES of the file, the last winning."""
+        """(types, colours, used) per tool from the first and last
+        FILAMENT_SCAN_BYTES of the file, the last winning. used is the
+        '; filament used [mm]' line as text (Orca and PrusaSlicer write it
+        in the footer, comma separated)."""
         chunk = FILAMENT_SCAN_BYTES
         found = {}
         with open(path, 'rb') as f:
@@ -2330,20 +3013,36 @@ class IFS:
                 if sep and key in ('filament_type', 'filament_colour'):
                     found[key] = [v.strip().strip('"')
                                   for v in value.split(';')]
-        return found.get('filament_type', []), found.get('filament_colour', [])
+                elif sep and key == 'filament used [mm]':
+                    found[key] = [v.strip() for v in value.split(',')]
+        return (found.get('filament_type', []),
+                found.get('filament_colour', []),
+                found.get('filament used [mm]', []))
+    def _used_tools(self, used):
+        """The tools a file prints with: above 0 mm in its '; filament used
+        [mm]' line (issue #67: Orca names every filament of the project,
+        used or not). Every tool when the file has no such line, and a tool
+        the line leaves out or gives no number for."""
+        def prints(t):
+            try:
+                return float(used[t]) > 0
+            except (IndexError, ValueError):
+                return True
+        return [t for t in self.tools if not used or prints(t)]
     def _file_filaments(self):
-        """(types, colours) per tool from the header or footer of the file
-        printing now ('; filament_type' and '; filament_colour', as Orca and
-        PrusaSlicer write them), so files made before this change work too.
-        ([], []) when there is no file or it has no such lines. Runs on the
-        reactor: a whole-file read stalled the MCU at print start (issue
-        #22), so this reads at most 2 * FILAMENT_SCAN_BYTES, once per print
-        (print start asks twice: _map_loaded and _warn_shared_slots). An
-        unreadable file gives one console warning per print."""
+        """(types, colours, used) per tool from the header or footer of the
+        file printing now ('; filament_type', '; filament_colour' and
+        '; filament used [mm]', as Orca and PrusaSlicer write them), so files
+        made before this change work too. ([], [], []) when there is no file
+        or it has no such lines. Runs on the reactor: a whole-file read
+        stalled the MCU at print start (issue #22), so this reads at most
+        2 * FILAMENT_SCAN_BYTES, once per print (print start asks twice:
+        _map_loaded and _warn_shared_slots). An unreadable file gives one
+        console warning per print."""
         vsd = self.printer.lookup_object('virtual_sdcard', None)
         path = vsd.file_path() if vsd is not None else None
         if not path:
-            return [], []
+            return [], [], []
         try:
             st = os.stat(path)
             key = (path, st.st_size, st.st_mtime_ns)
@@ -2359,16 +3058,18 @@ class IFS:
                 self.gcode.respond_info(
                     "IFS: warning: cannot read %s for filament colours: %s"
                     % (os.path.basename(path), e))
-            return [], []
+            return [], [], []
         self.file_filaments_cache = (key, res)
         return res
     def _warn_shared_slots(self):
         """Message only: two tools that map to one slot, but the file names
         different filament for them (type or colour), print with that slot's
-        filament. Shown once, when a print starts."""
-        types, colours = self._file_filaments()
+        filament. Only tools the file prints with (_used_tools). Shown once,
+        when a print starts."""
+        types, colours, used = self._file_filaments()
         if not types and not colours:
             return
+        printing = self._used_tools(used)
         def filament(t):
             mtype = types[t].strip().upper() if t < len(types) else ''
             col = colours[t].strip() if t < len(colours) else ''
@@ -2378,7 +3079,7 @@ class IFS:
                                  colours[t] if t < len(colours) else '') if x]
             return " ".join(parts) or "no filament named"
         for slot in self.channels:
-            tools = [t for t in self.tools if self.tool_map[t] == slot]
+            tools = [t for t in printing if self.tool_map[t] == slot]
             for i, a in enumerate(tools):
                 for b in tools[i + 1:]:
                     if filament(a) != filament(b):
@@ -2404,11 +3105,13 @@ class IFS:
         """Loaded-slot mode: each tool uses the loaded slot that matches its
         filament in the file (material, then nearest colour). Without file
         colours, tool t uses the (t mod n)th loaded slot in slot order. Returns
-        the loaded slots; none loaded leaves the map as it is."""
+        the loaded slots; none loaded leaves the map as it is. Tools the file
+        doesn't print with are matched too: a Tn outside the file (a macro, the
+        console) still gets the nearest filament."""
         loaded = self._mask(self.last_status.get('silk_state', 0))
         if not loaded:
             return loaded
-        types, colours = self._file_filaments()
+        types, colours, _ = self._file_filaments()
         new = []
         for t in self.tools:
             fallback = loaded[t % len(loaded)]
@@ -2462,13 +3165,74 @@ class IFS:
                             "(as stock does for a new spool)")
     def cmd_IFS_PREFEED(self, gcmd):
         chan = self._get_channel(gcmd)
+        self._refuse_blocked(gcmd)
         if chan == self.channel:
             raise gcmd.error("IFS_PREFEED: channel %d is loaded in the "
                              "toolhead" % (chan,))
-        self._run(self._prefeed_channel, chan, op="prefeed", target=chan)
+        self._run_runout_off(self._prefeed_channel, chan, op="prefeed",
+                             target=chan)
     # Full operations
+    def _pre_cut_retract(self, old, new):
+        """pre_cut_retract_length: before the cut of OLD (the swap to NEW
+        only primes, mode 2, in a print), release the lane and retract the
+        extruder alone. Returns the mm retracted (commanded, not measured),
+        which the prime adds; 0 when it doesn't apply (the reason goes to
+        the log). The toolhead sensor clear after it stops the swap: the
+        strand may have left the extruder."""
+        length = self.pre_cut_retract_length
+        if not length:
+            return 0.
+        now = self.reactor.monotonic()
+        extruder = self.printer.lookup_object('extruder', None)
+        heater = extruder.get_heater() if extruder is not None else None
+        gmove = self.printer.lookup_object('gcode_move', None)
+        factors = gmove.get_status(now) if gmove is not None else {}
+        reason = None
+        if self.channel != old or self.channel_source != "kiln":
+            reason = "slot %d not loaded by Kiln" % (old,)
+        elif self.refill_busy:
+            reason = "auto-refill"
+        elif not self._in_print():
+            reason = "not printing"
+        elif self._purge_mode() != 2:
+            reason = "purge mode is not 2"
+        elif any(self.materials[c - 1].get('type') != 'PLA'
+                 for c in (old, new)):
+            reason = "not PLA to PLA"
+        elif heater is None or heater.get_status(now)['temperature'] \
+                < heater.min_extrude_temp:
+            reason = "nozzle below min_extrude_temp"
+        elif any(abs(factors.get(k, 1.) - 1.) > 1e-6
+                 for k in ('extrude_factor', 'speed_factor')):
+            # The retract (G1, scaled) and the prime would differ
+            reason = "flow or speed override not 100 %"
+        elif self._head_has_filament() is not True:
+            reason = "toolhead sensor doesn't see filament"
+        elif not all(c in self._mask(self._query_status().get(
+                'silk_state')) for c in (old, new)):
+            reason = "no filament at the IFS for slot %d or %d" % (old, new)
+        if reason:
+            logging.info("ifs: pre-cut retract skipped: %s", reason)
+            return 0.
+        self._check_stop("pre-cut retract")
+        self._release(old)
+        self._check_stop("pre-cut retract")
+        # The strand moves from here on (_unload_left_in_tube)
+        self.unload_strand = old
+        self._track("cutting", "unloading", old)
+        self.gcode.run_script_from_command("M83\nG1 E-%s F%s" % (
+            self._fmt(length), self._fmt(self.pre_cut_retract_speed)))
+        if self._head_settled() is not True:
+            raise IfsError("pre-cut retract: the toolhead sensor cleared, "
+                           "the strand may have left the extruder; check "
+                           "the filament path (or lower "
+                           "pre_cut_retract_length)", fault=False)
+        self._check_stop("pre-cut retract")
+        logging.info("ifs: pre-cut retract of slot %d: %s mm", old,
+                     self._fmt(length))
+        return length
     def _swap(self, old, new, flush=None, rounds=None, purge=True,
-              at_print=False):
+              at_print=False, allow_pre_cut=False):
         toolhead = self.printer.lookup_object('toolhead')
         if old:
             self._track("cutting", "unloading", old)
@@ -2482,6 +3246,7 @@ class IFS:
         # Priming at the print needs the cut: cut_gcode takes the head back
         # there. Without a cut the head is still lifted: the box then.
         at_print = at_print and not purge and bool(old) and head is not False
+        compensation = 0.
         if old and head is False:
             logging.info("ifs: toolhead empty, skipping cut of channel %d",
                          old)
@@ -2492,15 +3257,25 @@ class IFS:
             # old strand there.
             self._track("cutting", "unloading", old)
             self._ensure_hot()
+            # An abort during the heat wait (heater held off) ends it here,
+            # before the cut's extruder move
+            self._check_stop("swap")
+            # pre_cut_retract_length (off by default): the prime puts back
+            # what it took
+            if allow_pre_cut and not purge and not at_print and old != new:
+                compensation = self._pre_cut_retract(old, new)
             extra = {'AT_PRINT': 1} if at_print else {}
+            # The strand moves from the cut on (_unload_left_in_tube)
+            self.unload_strand = old
             self._run_template(self.cut_template, OLD=old, NEW=new, **extra)
             toolhead.wait_moves()
             self._unload(old)
+            self.unload_strand = 0
             self._set_channel(0)
         self._select(new)
         self._load(new, self.load_length, self.load_speed)
         if not purge:
-            self._prime(old, new, at_print)
+            self._prime(old, new, at_print, compensation)
             self.swap_open = None
             return
         # Stock purge, in rounds: at the purge box, push the new strand
@@ -2542,19 +3317,22 @@ class IFS:
             self._clear_inserted(new)
         self._run_template(self.after_template, OLD=old, NEW=new)
         self.swap_open = None
-    def _prime(self, old, new, at_print=False):
+    def _prime(self, old, new, at_print=False, compensation=0.):
         """Second half of a swap without purge (the slicer purges: prime
         tower or its own flush): at the purge box, feed the new strand
-        prime_length into the nozzle (IFS and extruder together, as zMod's
-        nopoop insert), release the IFS, prime_gcode, F23, after_gcode.
+        prime_length (plus compensation, the pre-cut retract) into the
+        nozzle (IFS and extruder together, as zMod's nopoop insert),
+        release the IFS, prime_gcode, F23, after_gcode.
         Done at the box, not over the print, so the bead and any ooze stay
         off the part. at_print (prime_at_print, _at_print_ok): cut_gcode
         went back to the print position (the prime tower), so the prime is
         done there, as zMod does from layer 2 on, then prime_at_print_gcode
         instead of prime_gcode."""
         toolhead = self.printer.lookup_object('toolhead')
-        logging.info("ifs: swap %d -> %d without purge, prime %.0f mm%s",
-                     old, new, self.prime_length,
+        # compensation: what the pre-cut retract took back (none without)
+        insert_length = self.prime_length + compensation
+        logging.info("ifs: swap %d -> %d without purge, prime %s mm%s",
+                     old, new, self._fmt(insert_length),
                      " at the print position" if at_print else "")
         self._track("priming", "loading", new)
         if not at_print:
@@ -2562,8 +3340,8 @@ class IFS:
                                ROUND=1, ROUNDS=1)
         toolhead.wait_moves()
         self._ensure_hot()
-        if self.prime_length:
-            self._push(new, self.prime_length)
+        if insert_length:
+            self._push(new, insert_length)
         self._release(new)
         self._set_channel(new)
         self._track("priming", "loading", new)
@@ -2674,6 +3452,8 @@ class IFS:
         toolhead = self.printer.lookup_object('toolhead')
         self._track("cutting", "unloading", chan)
         self._run_template(self.before_template, OLD=chan, NEW=0)
+        # A failure puts the fan, sensor and G-code state back (abort_gcode)
+        self.swap_open = (chan, 0)
         try:
             if self._head_has_filament() is False:
                 logging.info("ifs: toolhead empty, skipping cut of channel %d",
@@ -2681,13 +3461,17 @@ class IFS:
             else:
                 self._track("cutting", "unloading", chan)
                 self._ensure_hot()
+                self._check_stop("unload channel %d" % (chan,))
+                # The strand moves from the cut on (_unload_left_in_tube)
+                self.unload_strand = chan
                 self._run_template(self.cut_template, OLD=chan, NEW=0)
                 toolhead.wait_moves()
                 self._unload(chan)
+                self.unload_strand = 0
         except Exception as err:
             if not self.stop_requested:
                 try:
-                    self._release(chan)
+                    self._release_after_error(chan)
                 except Exception as e:
                     # The unload error is the one the user needs to see
                     logging.warning("ifs: release channel %d after a failed "
@@ -2700,6 +3484,7 @@ class IFS:
         self._set_channel(0)
         self._release(chan)
         self._run_template(self.after_template, OLD=chan, NEW=0)
+        self.swap_open = None
     def _eject(self, chan):
         """Pull an idle lane out of the IFS (spool change), then release."""
         self._select(chan)
@@ -2709,7 +3494,12 @@ class IFS:
         self._release(chan)
     def _tool_change(self, gcmd, new):
         old = self.channel
-        if new == old and not gcmd.get_int('FORCE', 0):
+        self._refuse_blocked(gcmd)
+        self._refuse_no_head_mcu(gcmd)
+        # A slot only adopted at startup is loaded again (cut, unload: its
+        # check, load, purge): what is in the nozzle may be another slot's
+        if new == old and not gcmd.get_int('FORCE', 0) \
+                and self.channel_source != "adopted":
             if self._in_print():
                 # The print's first tool is already in the nozzle (the
                 # start purge cleared it): nothing left to purge
@@ -2724,26 +3514,36 @@ class IFS:
                              "done (nothing was cut)" % (new,))
         flush = gcmd.get_float('FLUSH', None, minval=0.)
         rounds = gcmd.get_int('ROUNDS', None, minval=1, maxval=5)
+        # The pre-cut retract only for the print's own tool changes (not
+        # an auto-refill's swap, nor one while paused or idle)
+        allow_pre_cut = not self.refill_busy and self._in_print()
         purge = self._swap_purges(gcmd)
         # Read here, before anything moves: the position is the print's
         at_print = not purge and self._at_print_ok()
-        self._require_homed()
+        home = self._require_homed(gcmd)
         # "swap" takes a slot out of the nozzle first, "load" fills it
         self._with_heat(gcmd, (old, new), self._swap, old, new, flush, rounds,
-                        purge, at_print, op="swap" if old else "load",
-                        target=new)
+                        purge, at_print, allow_pre_cut,
+                        op="swap" if old else "load",
+                        target=new, home=home)
     cmd_IFS_SWAP_help = ("Change to another IFS channel (cut, unload, load, "
                          "purge): CHANNEL= [TEMP=] [FLUSH=mm] [ROUNDS=] "
-                         "[PURGE=0|1]")
+                         "[PURGE=0|1] [HOME=1]")
     def cmd_IFS_SWAP(self, gcmd):
         self._tool_change(gcmd, self._get_channel(gcmd))
     cmd_IFS_LOAD_help = ("Load a slot into the nozzle, unloading the current "
-                         "one first: SLOT= [TEMP=]")
+                         "one first: SLOT= [TEMP=] [HOME=1]")
     def cmd_IFS_LOAD(self, gcmd):
         self._tool_change(gcmd, self._get_channel(gcmd, 'SLOT'))
     cmd_IFS_UNLOAD_help = ("Take the filament out of the nozzle (cut, unload); "
-                           "the lane stays threaded: [SLOT=] [TEMP=]")
+                           "the lane stays threaded: [SLOT=] [TEMP=] "
+                           "[HOME=1]")
     def cmd_IFS_UNLOAD(self, gcmd):
+        # A strand in the tube: the toolhead sensor reads empty, so the
+        # unload would only record "nothing loaded" and lift the block. The
+        # slot here may be a guess (UNLOAD_FILAMENT, the screen send the
+        # IFS's selected lane), so no lane is pulled on its word
+        self._refuse_blocked(gcmd)
         slot = gcmd.get_int('SLOT', self.channel, minval=0,
                             maxval=self.channels[-1])
         if not slot:
@@ -2751,25 +3551,350 @@ class IFS:
         if self.channel and slot != self.channel:
             raise gcmd.error("IFS_UNLOAD: slot %d is not loaded (slot %d is)"
                              % (slot, self.channel))
-        self._require_homed()
+        home = self._require_homed(gcmd)
         self._with_heat(gcmd, (slot,), self._unload_toolhead, slot,
-                        op="unload", target=slot)
+                        op="unload", target=slot, home=home)
     cmd_IFS_EJECT_help = ("Pull a slot's filament out of the IFS (unloads "
-                          "the nozzle first if it is the loaded one): SLOT=")
+                          "the nozzle first if it is the loaded one): SLOT= "
+                          "[HOME=1]")
     def cmd_IFS_EJECT(self, gcmd):
         slot = self._get_channel(gcmd, 'SLOT')
         if slot == self.channel:
-            self._require_homed()
+            home = self._require_homed(gcmd)
             def unload_and_eject():
                 self._unload_toolhead(slot)
                 self._eject(slot)
             self._with_heat(gcmd, (slot,), unload_and_eject, op="eject",
-                            target=slot)
+                            target=slot, home=home)
             return
         if not self.channel and self._head_has_filament():
             raise gcmd.error("IFS_EJECT: the toolhead holds filament from an "
                              "unknown slot; IFS_UNLOAD SLOT=n first")
         self._run(self._eject, slot, op="eject", target=slot)
+    # The slot in the toolhead, when Kiln doesn't know it (IFS_FIND_HEAD_SLOT)
+    def _find_candidates(self):
+        """Slots to try, from a fresh status: those with filament at the
+        IFS, the one the IFS has selected first (most likely the loaded
+        one)."""
+        st = self._run(self._query_status, wait=False)
+        present = self._mask(st.get('silk_state'))
+        first = st.get('chan', 0)
+        if first in present:
+            present = [first] + [c for c in present if c != first]
+        return present
+    def _lane_move(self, chan, length, speed, what):
+        """Move the selected lane LENGTH mm (negative: back), lane only, no
+        sensor stop; done when it returns. Serial: a stall (the IFS's fault
+        state) raises: the strand is not where it should be."""
+        if self.is_mcu_mode:
+            self._mcu_move(length, speed, what, self.load_timeout)
+            self.gcode.run_script_from_command(
+                "MANUAL_STEPPER STEPPER=%s ENABLE=0" % (self.feeder_name,))
+            return
+        self._command("F%d C%d L%s S%s" % (
+            10 if length > 0 else 11, chan, self._fmt(abs(length)),
+            self._fmt(speed)))
+        end = self.reactor.monotonic() + self.load_timeout
+        while True:
+            self._check_stop(what)
+            st = self._query_status()
+            if st['FFS_state'] == STATE_FAULT:
+                raise IfsError("%s faulted (stall %d): the strand did not move"
+                               % (what, st.get('stall_state', 0)))
+            if st['FFS_state'] == STATE_READY:
+                return
+            now = self.reactor.monotonic()
+            if now >= end:
+                raise self._timeout_error(what, st)
+            self.reactor.pause(now + self.poll_interval)
+    def _head_settled(self):
+        """The toolhead sensor after the moves so far have ended and it
+        has reported again."""
+        self.printer.lookup_object('toolhead').wait_moves()
+        if self.find_settle:
+            self.reactor.pause(self.reactor.monotonic() + self.find_settle)
+        return self._head_has_filament()
+    def _extruder_clears(self, length):
+        """Find, phase 1: retract the extruder alone (no lane is held) in
+        FIND_STEP steps, up to LENGTH mm, reading the toolhead sensor after
+        each. Returns the mm retracted when the sensor cleared, else None
+        (the cut end is out of the extruder gears then)."""
+        done = 0.
+        while done < length - 1e-6:
+            self._check_stop("find the slot in the toolhead")
+            step = min(FIND_STEP, length - done)
+            self.gcode.run_script_from_command("M83\nG1 E-%s F%s" % (
+                self._fmt(round(step, 3)), self._fmt(self.unload_speed)))
+            done += step
+            if self._head_settled() is False:
+                return done
+        return None
+    def _find_head_slot(self, chans):
+        """IFS_FIND_HEAD_SLOT, with the nozzle hot and the strand cut:
+        1. The extruder alone retracts the unload length (tuned, else
+           unload_length), no lane held. If that clears the toolhead
+           sensor, the sensor sits between the cutter and the extruder
+           gears and no lane pull can tell the slot (the extruder moves the
+           strand by itself): the strand is fed back where it was and the
+           user names the slot ("pick"; "tube" if it didn't come back).
+        2. Otherwise the cut end has left the gears, and only its own lane
+           can move it: each slot of chans in turn is pulled back that far,
+           lane only. A slot that doesn't clear the sensor is fed back the
+           same length (a stall there stops the find). The one that clears
+           it is fed back up to the sensor (it must bring filament back)
+           and then gets the normal unload (pull until clear, tube
+           pull-back, release).
+        Returns the slot; raises otherwise (find_result says why)."""
+        toolhead = self.printer.lookup_object('toolhead')
+        length = self._unload_len()
+        what = "find the slot in the toolhead"
+        self._track("cutting", "unloading", 0)
+        self._run_template(self.before_template, OLD=0, NEW=0)
+        # A failure puts the fan, sensor and G-code state back (abort_gcode)
+        self.swap_open = (0, 0)
+        tried = 0
+        self.find_strand = None
+        try:
+            self._ensure_hot()
+            # An abort during the heat wait (heater held off) ends it here
+            self._check_stop(what)
+            # From the cut on the strand moves: a failure may leave it above
+            # the toolhead sensor (_strand_left_in_tube)
+            self.find_strand = 0
+            self._run_template(self.cut_template, OLD=0, NEW=0)
+            toolhead.wait_moves()
+            # No lane may hold the strand while the extruder pulls it
+            held = self.mcu_selected if self.is_mcu_mode \
+                else self.last_status.get('chan', 0)
+            if held or self.is_mcu_mode:
+                self._release(held or self.channels[0])
+            self._track("unloading", "unloading", 0)
+            back = self._extruder_clears(length)
+            if back is not None:
+                self.gcode.run_script_from_command("M83\nG1 E%s F%s" % (
+                    self._fmt(round(back, 3)), self._fmt(self.unload_speed)))
+                if self._head_settled():
+                    self.find_result = "pick"
+                    raise IfsError(
+                        "the extruder alone clears the toolhead sensor on "
+                        "this printer, so pulling the slots can't tell "
+                        "which one is in the toolhead: name the slot "
+                        "(IFS_SET_CHANNEL CHANNEL=n), or pull the filament "
+                        "out by hand", fault=False)
+                self.find_result = "tube"
+                self.tube_blocked = True
+                self._save_variable('ifs_tube_blocked', True)
+                raise IfsError(
+                    "the extruder alone moved the filament past the toolhead "
+                    "sensor and it did not come back: it sits in the tube "
+                    "above the sensor, slot unknown. IFS_FIND_HEAD_SLOT "
+                    "SLOT=n (the slot it is from) pulls it back; pulled out "
+                    "by hand: IFS_SET_CHANNEL CHANNEL=0", fault=False)
+            found = 0
+            for chan in chans:
+                what = "find the slot in the toolhead: slot %d" % (chan,)
+                self._check_stop(what)
+                tried = chan
+                self.target_channel = chan
+                self._select(chan)
+                cleared = self._retract_until_clear(
+                    chan, length, self.unload_speed, what, must_clear=False)
+                toolhead.wait_moves()
+                self._wait_ready(self.unload_timeout, what)
+                if cleared is None and self._head_settled():
+                    logging.info("ifs: find: slot %d pulled back %g mm, the "
+                                 "toolhead sensor still sees filament",
+                                 chan, length)
+                    # Back where it was (a stall here: it isn't)
+                    self._track("feeding", "loading", chan)
+                    self._lane_move(chan, length, self.unload_speed,
+                                    "feed slot %d back" % (chan,))
+                    continue
+                # This slot's strand left the sensor: a failure from here on
+                # leaves it in the tube above it
+                self.find_strand = chan
+                self._track("feeding", "loading", chan)
+                if not self._feed_until_head(chan, length + 10.,
+                                             self.unload_speed, what):
+                    self.find_result = "error"
+                    raise IfsError(
+                        "the toolhead sensor cleared while slot %d was pulled "
+                        "back, but slot %d does not bring filament back to "
+                        "it; nothing is recorded: check the toolhead and the "
+                        "tube" % (chan, chan), fault=False)
+                found = chan
+                break
+            if not found:
+                self.find_result = "none"
+                raise IfsError(
+                    "no slot cleared the toolhead sensor (tried %s, %g mm "
+                    "each): pull the filament out of the toolhead by hand "
+                    "(cut the tip first if it is not cut), then try again"
+                    % (", ".join(str(c) for c in chans), length), fault=False)
+            logging.info("ifs: find: slot %d is the one in the toolhead",
+                         found)
+            self._unload(found)
+        except Exception:
+            if not self.find_result or self.find_result == "found":
+                self.find_result = "error"
+            if tried and not self.stop_requested:
+                try:
+                    self._release_after_error(tried)
+                except Exception as e:
+                    logging.warning("ifs: release channel %d after a failed "
+                                    "find: %s", tried, e)
+            raise
+        self.find_result = "found"
+        self.find_strand = None
+        self._set_channel(0)
+        self._release(found)
+        self._run_template(self.after_template, OLD=found, NEW=0)
+        self.swap_open = None
+        return found
+    def _strand_left_in_tube(self):
+        """After a failed or stopped find (the IFS reset by then): when the
+        strand had moved (the cut on) and the toolhead sensor now reads
+        empty, the cut strand sits in the tube above it, where the next
+        load or pre-feed would push into it. Block the tube as the "tube"
+        result does. Returns the note for the error ("" none)."""
+        slot, self.find_strand = self.find_strand, None
+        if slot is None or self.tube_blocked:
+            return ""
+        if self.find_settle:
+            # A fresh reading, after the moves the reset ended
+            self.reactor.pause(self.reactor.monotonic() + self.find_settle)
+        if self.head_state() is not False:
+            return ""
+        self.find_result = "tube"
+        self.tube_blocked, self.tube_slot = True, slot
+        self._save_variable('ifs_tube_blocked', True)
+        logging.info("ifs: find failed with the strand (slot %s) above the "
+                     "toolhead sensor: tube blocked", slot or "unknown")
+        if slot:
+            return ("the toolhead sensor is clear now: slot %d's strand "
+                    "sits in the tube above it. IFS_FIND_HEAD_SLOT SLOT=%d "
+                    "pulls it back; pulled out by hand: IFS_SET_CHANNEL "
+                    "CHANNEL=0" % (slot, slot))
+        return ("the toolhead sensor is clear now: the strand sits in the "
+                "tube above it, slot unknown. IFS_FIND_HEAD_SLOT SLOT=n (the "
+                "slot it is from) pulls it back; pulled out by hand: "
+                "IFS_SET_CHANNEL CHANNEL=0")
+    def _tube_unload(self, chan):
+        """IFS_FIND_HEAD_SLOT SLOT=n with the tube blocked: the user says
+        the strand above the toolhead sensor is slot n's. Pull lane n back
+        the unload length plus the tube pull-back (no sensor can see it),
+        release it."""
+        what = "pull slot %d back from the tube" % (chan,)
+        self._select(chan)
+        self._lane_move(chan, -(self._unload_len() + self._tube_len()),
+                        self.unload_speed, what)
+        self._set_channel(0)
+        self._release(chan)
+        self.find_result = "found"
+    cmd_IFS_FIND_HEAD_SLOT_help = (
+        "Filament in the toolhead from a slot Kiln doesn't know: find the "
+        "slot and unload it: [TEMP=] [HOME=1]; SLOT=n names it instead (a "
+        "strand left in the tube is pulled back)")
+    def cmd_IFS_FIND_HEAD_SLOT(self, gcmd):
+        # Nothing of an earlier find is read as this one's result
+        self.head_found = 0
+        self.find_result = ""
+        slot = gcmd.get_int('SLOT', 0, minval=0, maxval=self.channels[-1])
+        if not self.is_mcu_mode and self.fd is None:
+            raise gcmd.error("IFS: not connected")
+        ps = self.printer.lookup_object('print_stats', None)
+        if ps is not None and ps.get_status(self.reactor.monotonic()).get(
+                'state') in ("printing", "paused"):
+            raise gcmd.error("IFS_FIND_HEAD_SLOT: not during a print")
+        if slot and self.tube_blocked:
+            try:
+                self._run(self._tube_unload, slot, op="unload", target=slot)
+            except self.gcode.error:
+                self.find_result = "error"
+                raise
+            self.head_found = slot
+            gcmd.respond_info("IFS: slot %d pulled back from the tube" % (slot,))
+            return
+        if slot:
+            # Filament in the toolhead (or not): the user names its slot
+            self._set_channel(slot, "user")
+            self.head_found = slot
+            self.find_result = "found"
+            gcmd.respond_info("IFS: slot %d recorded as in the toolhead"
+                              % (slot,))
+            return
+        if self.head_sensor is None:
+            raise gcmd.error("IFS_FIND_HEAD_SLOT needs the toolhead sensor "
+                             "(head_sensor in [ifs])")
+        if self.tube_blocked:
+            self.find_result = "tube"
+            if self.tube_slot:
+                raise gcmd.error(
+                    "IFS_FIND_HEAD_SLOT: the tube above the toolhead sensor "
+                    "holds slot %d's filament: give SLOT=%d"
+                    % (self.tube_slot, self.tube_slot))
+            raise gcmd.error("IFS_FIND_HEAD_SLOT: the tube above the toolhead "
+                             "sensor holds filament from an unknown slot: "
+                             "give SLOT=n (the slot it is from)")
+        head = self.head_state()
+        if head is None:
+            raise gcmd.error("IFS_FIND_HEAD_SLOT: the toolhead sensor has "
+                             "no reading yet; try again")
+        if not head:
+            # Pulled out by hand after a find that didn't end: nothing
+            # whose slot is unknown is left (the tube isn't blocked here).
+            # A slot only adopted at startup isn't in it either
+            self._close_find(tube=False)
+            if self.channel and self.channel_source == "adopted":
+                self._set_channel(0)
+            gcmd.respond_info("IFS: the toolhead is empty")
+            return
+        # A slot only adopted at startup is a guess: found like an unknown
+        # one (tried first)
+        guess = self.channel if self.channel_source == "adopted" else 0
+        if self.channel and not guess:
+            self.head_found = self.channel
+            gcmd.respond_info("IFS: slot %d is in the toolhead (known)"
+                              % (self.channel,))
+            return
+        home = self._require_homed(gcmd)
+        chans = self._find_candidates()
+        if guess in chans:
+            chans = [guess] + [c for c in chans if c != guess]
+        if not chans:
+            raise gcmd.error("IFS_FIND_HEAD_SLOT: no slot has filament at "
+                             "the IFS: pull the filament out of the toolhead "
+                             "by hand (cut the tip first), then try again")
+        if guess:
+            # The find records what it finds; failing, nothing is loaded
+            # (the guess is not put back: the slot stays unknown)
+            logging.info("ifs: find: adopted channel %d dropped, tried "
+                         "first", guess)
+            self._set_channel(0)
+        if not self.find_open:
+            self.find_open = True
+            self._save_variable('ifs_find_open', True)
+        restore = self._heat(gcmd, chans, fallback=self.find_temp)
+        runout_on = self._runout_off(always=True)
+        try:
+            # keep_stop: an abort during the slot query above counts
+            found = self._run(self._find_head_slot, chans, op="unload",
+                              target=0, keep_stop=True, home=home)
+        except self.gcode.error as e:
+            if not self.find_result:
+                self.find_result = "error"
+            note = self._strand_left_in_tube()
+            if note:
+                raise gcmd.error("%s; %s" % (e, note))
+            raise
+        finally:
+            if runout_on is not None:
+                runout_on()
+            self.find_strand = None
+            self._restore_heat(restore)
+        self.head_found = found
+        gcmd.respond_info("IFS: slot %d was in the toolhead; unloaded"
+                          % (found,))
     # Swap tuning (QuickSwap-like). Measures feed speed, each lane's
     # distance to the toolhead sensor and the unload length, from the head
     # sensor's timing (time x speed, so about +-5 mm at 1200 mm/min).
@@ -2812,12 +3937,34 @@ class IFS:
         """Feed a lane from where it rests up to the head sensor, then park
         it again. Returns the distance fed (mm)."""
         what = "channel %d at %g mm/min" % (chan, speed)
-        if not self._feed_until_head(chan, self.load_length, speed, what):
+        try:
+            reached = self._feed_until_head(chan, self.load_length, speed,
+                                            what)
+        except IfsError:
+            if not self.stop_requested:
+                self._tune_check_present(chan)
+            raise
+        if not reached:
+            self._tune_check_present(chan)
             raise IfsError("%s: filament did not reach the toolhead"
                            % (what,))
         dist = self.last_feed
         self._tune_park(chan, speed)
         return dist
+    def _tune_check_present(self, chan):
+        """After a failed tuning feed: raises SlotEmpty if the slot has no
+        filament at the IFS any more (fresh status), so the failure isn't
+        read as a speed or tube limit. Keeps the feed's own error when the
+        status can't be read."""
+        try:
+            st = self._query_status()
+        except IfsError as e:
+            logging.info("ifs: tune: status after a failed feed: %s", e)
+            return
+        if chan not in self._mask(st.get('silk_state')):
+            logging.info("ifs: tune: slot %d has no filament at the IFS",
+                         chan)
+            raise SlotEmpty(chan)
     def _tune_recover(self, chan):
         """After a failed tuning feed: clear the fault and pull back what
         was fed (best effort)."""
@@ -2855,6 +4002,9 @@ class IFS:
                     raise
                 logging.info("ifs: tune: %g mm/min failed: %s", speed, e)
                 self._tune_recover(chan)
+                if isinstance(e, SlotEmpty):
+                    # Not a speed limit: nothing is saved
+                    raise
                 break
             if ref is None:
                 ref = min(dists)
@@ -2878,18 +4028,25 @@ class IFS:
     def _tune_unload(self, chan):
         """A real unload of the loaded lane (cut, pull until the head
         sensor clears, tube pull-back), measured. Returns the mm it took
-        to clear the sensor."""
+        to clear the sensor. A failure runs abort_gcode (fan, sensor and
+        G-code state back) and, with the toolhead clear, blocks the tube,
+        as IFS_UNLOAD's (the Rust port of klippy, stage 7 I3b)."""
         toolhead = self.printer.lookup_object('toolhead')
         self._run_template(self.before_template, OLD=chan, NEW=0)
+        self.swap_open = (chan, 0)
         self._ensure_hot()
+        # The strand moves from the cut on (_unload_left_in_tube)
+        self.unload_strand = chan
         self._run_template(self.cut_template, OLD=chan, NEW=0)
         toolhead.wait_moves()
         # Longer than needed: the sensor ends it
         cleared = self._unload(chan, length=1.5 * max(self.unload_length,
                                                       self._unload_len()))
+        self.unload_strand = 0
         self._set_channel(0)
         self._release(chan)
         self._run_template(self.after_template, OLD=chan, NEW=0)
+        self.swap_open = None
         return cleared
     def _tune_tube(self, chan, other, speed):
         """Shortest pull-back after the head sensor clears that still lets
@@ -2906,6 +4063,7 @@ class IFS:
             self._tune_note(self.tune_progress or 0., what)
             self._select(chan)
             if not self._feed_until_head(chan, self.load_length, speed, what):
+                self._tune_check_present(chan)
                 raise IfsError("%s: filament did not reach the toolhead"
                                % (what,))
             self._retract_until_clear(chan, self.load_length, speed, what)
@@ -2914,8 +4072,15 @@ class IFS:
             last = t
             self._select(other)
             try:
-                if not self._feed_until_head(other, self.load_length, speed,
-                                             what):
+                try:
+                    reached = self._feed_until_head(other, self.load_length,
+                                                    speed, what)
+                except IfsError:
+                    if not self.stop_requested:
+                        self._tune_check_present(other)
+                    raise
+                if not reached:
+                    self._tune_check_present(other)
                     raise IfsError("slot %d did not reach the toolhead"
                                    % (other,))
                 if expect is None:
@@ -2927,6 +4092,9 @@ class IFS:
                     raise
                 logging.info("ifs: tune: %s: %s", what, e)
                 self._tune_recover(other)
+                if isinstance(e, SlotEmpty):
+                    # Not a blocked merge: nothing is saved
+                    raise
                 break
             self._tune_park(other, speed)
             best = t
@@ -3004,6 +4172,7 @@ class IFS:
         """CHANNEL=, else every slot with filament in the IFS (fresh F13)."""
         if not self.is_mcu_mode and self.fd is None:
             raise gcmd.error("IFS: not connected")
+        self._refuse_blocked(gcmd)
         if self.head_sensor is None:
             raise gcmd.error("IFS tuning needs the toolhead sensor "
                              "(head_sensor in [ifs])")
@@ -3041,17 +4210,17 @@ class IFS:
             do_tube = False
         unload = do_unload and self.channel \
             and self._head_has_filament() is not False
-        restore = self._runout_off()
+        restore = self._runout_off(always=True)
         try:
             if unload:
                 # A real unload: cut and extruder move, so homed and hot.
                 # Only for that part: feeding to the head sensor needs no
                 # heat.
-                self._require_homed()
+                home = self._require_homed(gcmd)
                 self.tune_unloaded = self.channel
                 self._with_heat(gcmd, (self.channel,), self._tune_all, chans,
                                 False, False, True, False, op="tune",
-                                target=self.channel)
+                                target=self.channel, home=home)
             self._run(self._tune_all, chans, do_speed, do_load, False, do_tube,
                       op="tune", target=chans[0])
         finally:
@@ -3061,7 +4230,7 @@ class IFS:
     cmd_IFS_TUNE_help = ("Tune swaps (QuickSwap-like): unload length, feed "
                          "speed, each slot's load distance; saved in "
                          "variables.cfg. [CHANNEL=] [SPEED=1] [LOAD=1] "
-                         "[UNLOAD=1] [TUBE=0] [TEMP=]")
+                         "[UNLOAD=1] [TUBE=0] [TEMP=] [HOME=1]")
     def cmd_IFS_TUNE(self, gcmd):
         self._tune_cmd(gcmd, gcmd.get_int('SPEED', 1), gcmd.get_int('LOAD', 1),
                        gcmd.get_int('UNLOAD', 1), gcmd.get_int('TUBE', 0))
@@ -3119,7 +4288,8 @@ class IFS:
         gcmd.respond_info("IFS: tuning reset, swaps use the [ifs] values")
 
 class IfsMaterials:
-    """printer.ifs_materials: per-slot type, colour and temperature."""
+    """printer.ifs_materials: per-slot type, colour, temperature and the
+    spool's details."""
     def __init__(self, ifs):
         self.ifs = ifs
     def get_status(self, eventtime):
