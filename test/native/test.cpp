@@ -249,6 +249,20 @@ void testCachedStatus() {
     expect(m.handle("F13"), "", "stale readings: no unit, no reply");
 }
 
+void testReplyBytes() {
+    check(mux::isReplyByte('F') && mux::isReplyByte(' ')
+          && mux::isReplyByte('~'), "printable ASCII kept");
+    check(mux::isReplyByte('\r') && mux::isReplyByte('\n'), "CR LF kept");
+    check(!mux::isReplyByte(0xff) && !mux::isReplyByte(0x00)
+          && !mux::isReplyByte(0x7f) && !mux::isReplyByte('\t'),
+          "0xFF, NUL, DEL, tab dropped");
+    // The reply seen through two units on an IFS bus: b'\xffF15 ok. \r\n'
+    std::string raw = "\xff" "F15 ok. \r\n", kept;
+    for (char c : raw)
+        if (mux::isReplyByte((uint8_t)c)) kept += c;
+    expect(kept, "F15 ok. \r\n", "0xFF before a reply dropped");
+}
+
 int main() {
     testHelpers();
     testIdentity();
@@ -260,6 +274,7 @@ int main() {
     testAbsentUnit();
     testOutOfRange();
     testCachedStatus();
+    testReplyBytes();
     printf("%d checks, %d failed\n", checks, failures);
     return failures ? 1 : 0;
 }

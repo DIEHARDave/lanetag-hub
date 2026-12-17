@@ -100,7 +100,13 @@ public:
         bool got = false;
         while (true) {
             if (port_.available()) {
-                reply += char(port_.read());
+                // Line noise (a 0xFF when the bus turns around) is dropped
+                // and does not start the reply: ifs.py matches replies by
+                // their first characters ("F15 ok"), and a noise byte would
+                // also end the wait for a reply that has not begun.
+                uint8_t b = port_.read();
+                if (!mux::isReplyByte(b)) continue;
+                reply += char(b);
                 last = micros();
                 got = true;
                 continue;

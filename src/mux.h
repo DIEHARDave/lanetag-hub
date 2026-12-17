@@ -99,4 +99,10 @@ bool param(const std::string& line, char p, long& value);
 std::string setParam(const std::string& line, char p, long value);
 // A unit's reply with "channel <local>" / "chan <local>" made global.
 std::string globalizeReply(const std::string& reply, int local, int global);
+// True for a byte an IFS reply can hold: printable ASCII, CR, LF. Anything
+// else on the IFS bus is line noise, such as the 0xFF a transceiver puts
+// on RX when the bus turns around between units.
+inline bool isReplyByte(uint8_t b) {
+    return (b >= 0x20 && b < 0x7f) || b == '\r' || b == '\n';
+}
 }  // namespace mux
