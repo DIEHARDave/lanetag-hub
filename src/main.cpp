@@ -163,9 +163,36 @@ void setupUnits() {
 // One link to the printer. A command ends at '\n' or, like the IFS's own
 // idle-line receive, after a pause in the byte stream. Each link has its own
 // line buffer, and a reply goes only to the link the command came from.
+std::string linkStats();
+std::string traceDump();
+
+// `cmd` with any whitespace around or inside it.
+bool isCmd(const std::string& s, const char* cmd) {
+    std::string w;
+    for (char c : s)
+        if (!isspace((unsigned char)c)) w += c;
+    return w == cmd;
+}
+
 class HostLink {
 public:
     HostLink(Stream& port, int en) : port_(port), en_(en) {}
+
+    // Debug counters (Z90): bytes and lines in, replies out, lines that got
+    // no reply, and the last bytes received.
+    uint32_t rxBytes = 0, lines = 0, replies = 0, silent = 0;
+    uint8_t last[24] = {};
+    uint8_t lastLen = 0;
+    // Z91 trace: the last exchanges, oldest first.
+    struct Trace {
+        uint32_t at;            // millis() when the line was complete
+        uint16_t busyMs;        // how long handling it took
+        uint16_t replyLen;
+        char cmd[12];
+    };
+    static constexpr int TRACE = 16;
+    Trace trace[TRACE] = {};
+    uint32_t traced = 0;
 
     void begin() {
         if (en_ < 0) return;
@@ -173,10 +200,19 @@ public:
         digitalWrite(en_, EN_RX_LEVEL);
     }
 
+    // Nothing received that is not handled yet.
+    bool idle() { return line_.empty() && !port_.available(); }
+
     void poll() {
         while (port_.available()) {
             char c = port_.read();
             lastByte_ = micros();
+            rxBytes++;
+            if (lastLen == sizeof last) {
+                memmove(last, last + 1, sizeof last - 1);
+                lastLen--;
+            }
+            last[lastLen++] = uint8_t(c);
             if (c == '\n')
                 run();
             else if (line_.size() < 200)
@@ -187,15 +223,33 @@ public:
 
 private:
     void run() {
-        std::string text = mux_.handle(line_);
+        lines++;
+        uint32_t t0 = millis();
+        // Z90 and Z91 are the board's link diagnostics (Z3-Z6 are left free for
+        // IFS Jacker style peripherals); Mux handles the rest.
+        std::string text = isCmd(line_, "Z90")   ? linkStats()
+                           : isCmd(line_, "Z91") ? traceDump()
+                                                 : mux_.handle(line_);
+        Trace& tr = trace[traced++ % TRACE];
+        tr.at = t0;
+        snprintf(tr.cmd, sizeof tr.cmd, "%s", line_.c_str());
+        for (char& c : tr.cmd)
+            if (c == '\r' || c == '\n' || c == ' ') c = c == ' ' ? '_' : 0;
+        tr.replyLen = text.size();
         line_.clear();
-        if (text.empty()) return;
+        tr.busyMs = millis() - t0;
+        if (text.empty()) {
+            silent++;
+            return;
+        }
+        replies++;
         if (en_ >= 0) digitalWrite(en_, EN_TX_LEVEL);
         sendStart(port_);
         port_.write(reinterpret_cast<const uint8_t*>(text.data()), text.size());
         port_.write("\r\n", 2);
         sendDone(port_);
         if (en_ >= 0) digitalWrite(en_, EN_RX_LEVEL);
+        tr.busyMs = millis() - t0;
     }
 
     Stream& port_;
@@ -210,6 +264,54 @@ HostLink usbHost(Serial, -1);
 #if HOST_HAS_UART
 HostLink uartHost(hostPort, HOST_HAS_EN ? HOST_EN : -1);
 #endif
+
+// Z90: what the UART/RS-485 printer link has received and answered, and its
+// last bytes in hex, for wiring checks: ask over USB while the printer
+// polls. No bytes = nothing reaches RX; garbled bytes = A/B swapped.
+std::string linkStats() {
+#if HOST_HAS_UART
+    const HostLink& h = uartHost;
+    std::string hex;
+    char b[4];
+    for (int i = 0; i < h.lastLen; i++) {
+        snprintf(b, sizeof b, "%02x", h.last[i]);
+        hex += b;
+    }
+    char out[200];
+    snprintf(out, sizeof out,
+             "Z90 ok. uart_rx_bytes: %lu lines: %lu replies: %lu no_reply: %lu "
+             "last: %s",
+             (unsigned long)h.rxBytes, (unsigned long)h.lines,
+             (unsigned long)h.replies, (unsigned long)h.silent,
+             hex.empty() ? "-" : hex.c_str());
+    return out;
+#else
+    return "Z90 ok. no uart link";
+#endif
+}
+
+// Z91: the UART link's last exchanges: ms since the previous one, command,
+// ms until the reply was out, reply length (0 = no reply).
+std::string traceDump() {
+#if HOST_HAS_UART
+    const HostLink& h = uartHost;
+    std::string out = "Z91 ok.";
+    char b[48];
+    uint32_t n = h.traced < HostLink::TRACE ? h.traced : HostLink::TRACE;
+    uint32_t prev = 0;
+    for (uint32_t i = h.traced - n; i < h.traced; i++) {
+        const HostLink::Trace& tr = h.trace[i % HostLink::TRACE];
+        snprintf(b, sizeof b, " [+%lu %s %ums %u]",
+                 (unsigned long)(prev ? tr.at - prev : 0), tr.cmd,
+                 (unsigned)tr.busyMs, (unsigned)tr.replyLen);
+        out += b;
+        prev = tr.at;
+    }
+    return out;
+#else
+    return "Z91 ok. no uart link";
+#endif
+}
 
 void beginPort(decltype(ifsPort)& port, int tx, int rx) {
 #if defined(ARDUINO_ARCH_RP2040)
@@ -256,10 +358,15 @@ void setup() {
 }
 
 void loop() {
+    bool idle = true;
 #if HOST_HAS_USB
     usbHost.poll();
+    idle = idle && usbHost.idle();
 #endif
 #if HOST_HAS_UART
     uartHost.poll();
+    idle = idle && uartHost.idle();
 #endif
+    // Unit status in the background, so F13 is answered at once.
+    if (idle) mux_.refresh(millis());
 }

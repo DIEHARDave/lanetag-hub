@@ -30,14 +30,16 @@ local channel `(c − 1) % 4 + 1`.
 | any F command with `C<c>` | sends it to the unit of `c` with `C` set to the local channel; that unit becomes the **active unit** | the unit's reply, `channel <local>` / `chan <local>` made global |
 | `C<c>` beyond the channel count | sends it unchanged to the active unit | that unit's own refusal |
 | `C<c>` on a unit that does not answer | — | `F<n> ok. FFS channel not exist.` (F23/F24: `F<n> ok. no chan.`) |
-| `F13` | asks every unit | merged status (below) |
+| `F13` | nothing: answered from background readings (below) | merged status (below) |
 | `F22` | asks every unit | `F22 ok. ffs_channels_insert: <merged mask>` |
 | `F15`, `F42`, `F43`, `F112` | sends to **every** unit (stop, reset, current) | the active unit's reply |
 | `F37` (bootloader entry) | nothing | no reply |
 | any other F command (no `C`) | sends it to the active unit | its reply, unchanged |
 | `Z1` | — | `Z1 ok.` |
-| `Z2` | — | `Z2 ok. software: "LaneTag Hub" version: "<v>" ifs_count: <n> channel_count: <4n> units_present: <bitmask>` |
-| other `Z` | — | no reply |
+| `Z2` | — | `Z2 ok. software: "LaneTag Hub" version: "<v>" ifs_count: <n> channel_count: <4n> units_present: <count> units_mask: <bitmask>` (bit u = unit u answered its last command) |
+| `Z90` | — | board diagnostics: `Z90 ok. uart_rx_bytes: <n> lines: <n> replies: <n> no_reply: <n> last: <hex>`, the UART/RS-485 printer link's counters and last bytes received |
+| `Z91` | — | board diagnostics: the UART link's last 16 exchanges, `[+<ms since previous> <command> <ms until the reply was out> <reply length>]` |
+| other `Z` | — | no reply (`Z3`-`Z6` are kept free for IFS Jacker style peripherals) |
 
 `Z` commands never reach a unit (a stock IFS ignores them anyway).
 
@@ -63,6 +65,25 @@ F13 ok. FFS_state: <s> silk_state: <m> chan: <c> ffs_channels_insert: <m>
   missing, so slot numbers never move.
 
 No unit answering = no reply (the host sees the IFS gone).
+
+### Reply timing and background status
+
+A host may read a reply only until the line goes quiet: Zmod's `zmod_ifs`
+waits up to 200 ms for the first byte, then stops 40 ms after the last
+one. A reply that comes later is taken as the answer to its *next*
+command. A real IFS answers fast enough that such a slip mends itself on
+the next exchange; a slow reply does not, and every reply after it is one
+behind (seen on an AD5X: `F24` got the previous `F13`'s reply and the
+load failed).
+
+So `F13` is never relayed while the host waits. While both host links are
+idle the board asks each unit for `F13` in turn: answering units every
+250 ms, missing ones every 3 s (each costs a full reply timeout), and
+every unit right after a command that may change state. `F13` is then
+built from those readings at once (about 1 ms); readings older than 2 s
+are not used, and without any the units are asked directly, as before.
+Other commands go to the unit while the host waits; a unit answers them
+within a few ms.
 
 ## Differences from the IFS Jacker
 

@@ -65,8 +65,10 @@ struct FakeUnit {
 
 struct FakeBus : UnitBus {
     std::vector<FakeUnit> units;
+    int calls[MAX_UNITS] = {};      // transactions per unit, answered or not
     explicit FakeBus(int n) : units(n) {}
     bool transact(int unit, const std::string& cmd, std::string& reply) override {
+        if (unit >= 0 && unit < MAX_UNITS) calls[unit]++;
         if (unit < 0 || unit >= (int)units.size() || !units[unit].online)
             return false;
         reply = units[unit].handle(cmd);
@@ -183,6 +185,9 @@ void testAbsentUnit() {
     check(st.find("channel_count: 8") != std::string::npos, "count stays 8", st);
     check(st.find("silk_state: 15 ") != std::string::npos, "absent unit empty", st);
     check(m.presentMask() == 1, "unit 1 absent");
+    std::string z2 = m.handle("Z2");
+    check(z2.find("units_present: 1 units_mask: 1") != std::string::npos,
+          "Z2 count and mask", z2);
     expect(m.handle("F10 C5"), "F10 ok. FFS channel not exist.", "absent channel");
     expect(m.handle("F24 C7"), "F24 ok. no chan.", "absent select");
     check(m.activeUnit() == 0, "active unchanged");
@@ -200,6 +205,50 @@ void testOutOfRange() {
 
 }  // namespace
 
+// Background readings: F13 answered without touching the bus, refreshed
+// after a state change, absent units polled rarely, stale readings dropped.
+void testCachedStatus() {
+    FakeBus bus(2);
+    bus.units[1].online = false;
+    Mux m(bus, 2);
+    uint32_t t = 1000;
+    check(m.refresh(t), "first refresh polls");          // unit 0
+    check(m.refresh(t), "second refresh polls");         // unit 1 (absent)
+    check(!m.refresh(t + 10), "nothing due yet");
+    size_t before = bus.units[0].log.size();
+    std::string st = m.handle("F13");
+    check(st.find("silk_state: 15 ") != std::string::npos, "cached F13", st);
+    check(st.find("channel_count: 8") != std::string::npos, "cached count", st);
+    check(bus.units[0].log.size() == before, "cached F13 left the bus alone");
+
+    // A load changes the state: the next refresh polls at once, and F13
+    // shows the move.
+    expect(m.handle("F10 C2"), "F10 ok. FFS channel 2 feeding.", "load");
+    check(m.refresh(t + 20), "refresh after a command");
+    st = m.handle("F13");
+    check(st.find("FFS_state: 21 ") != std::string::npos, "F13 shows the load", st);
+
+    // Present units every REFRESH_MS, the absent one only every ABSENT_MS.
+    t += 20;
+    while (m.refresh(t)) {}                              // drain due polls
+    int c0 = bus.calls[0], c1 = bus.calls[1];
+    for (uint32_t dt = 10; dt < 2000; dt += 10) m.refresh(t + dt);
+    int p0 = bus.calls[0] - c0, p1 = bus.calls[1] - c1;
+    check(p0 >= 7 && p0 <= 8, "present unit about every 250 ms",
+          std::to_string(p0));
+    check(p1 == 0, "absent unit not within 2 s", std::to_string(p1));
+    for (uint32_t dt = 2000; dt <= Mux::ABSENT_MS + 10; dt += 10)
+        m.refresh(t + dt);
+    check(bus.calls[1] - c1 == 1, "absent unit after ABSENT_MS",
+          std::to_string(bus.calls[1] - c1));
+
+    // Readings that stop coming go stale: F13 polls the units itself.
+    bus.units[0].online = false;
+    for (uint32_t dt = 0; dt <= Mux::STALE_MS + Mux::ABSENT_MS; dt += 50)
+        m.refresh(t + 300 + dt);
+    expect(m.handle("F13"), "", "stale readings: no unit, no reply");
+}
+
 int main() {
     testHelpers();
     testIdentity();
@@ -210,6 +259,7 @@ int main() {
     testBroadcast();
     testAbsentUnit();
     testOutOfRange();
+    testCachedStatus();
     printf("%d checks, %d failed\n", checks, failures);
     return failures ? 1 : 0;
 }

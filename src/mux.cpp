@@ -162,15 +162,18 @@ std::string Mux::handle(const std::string& raw) {
         if (num == 1) return "Z1 ok.";
         if (num == 2)
             return format("Z2 ok. software: \"LaneTag Hub\" version: \"%s\" "
-                          "ifs_count: %d channel_count: %d units_present: %u",
+                          "ifs_count: %d channel_count: %d units_present: %d "
+                          "units_mask: %u",
                           LANETAG_HUB_VERSION, units_, channelCount(),
-                          (unsigned)present_);
+                          presentCount(), (unsigned)present_);
         return "";
     }
     if (letter != 'F') {
         send(active_, line, reply);
         return reply;
     }
+    if (num != 13 && num != 21 && num != 22 && num != 19)
+        for (Reading& r : readings_) r.due = true;     // may change state
     switch (num) {
     case 13: return status();
     case 22: return insertMask();
@@ -235,15 +238,64 @@ int Mux::shiftState(int state, int unit) {
     return state;
 }
 
+bool Mux::refresh(uint32_t nowMs) {
+    now_ = nowMs;
+    clock_ = true;
+    for (int i = 0; i < units_; i++) {
+        int u = (nextPoll_ + i) % units_;
+        Reading& r = readings_[u];
+        uint32_t every = r.ok ? REFRESH_MS : ABSENT_MS;
+        if (!r.due && nowMs - r.polledAt < every) continue;
+        std::string reply;
+        Status st;
+        r.ok = send(u, "F13", reply) && parseStatus(reply, st);
+        if (r.ok) {
+            r.st = st;
+            r.okAt = nowMs;
+        }
+        r.polledAt = nowMs;
+        r.due = false;
+        nextPoll_ = (u + 1) % units_;
+        return true;
+    }
+    return false;
+}
+
 std::string Mux::status() {
     Status st[MAX_UNITS];
     bool ok[MAX_UNITS] = {};
+    bool cached = false;
+    if (clock_)
+        for (int u = 0; u < units_; u++) {
+            const Reading& r = readings_[u];
+            ok[u] = r.ok && now_ - r.okAt <= STALE_MS;
+            if (ok[u]) {
+                st[u] = r.st;
+                cached = true;
+            }
+        }
+    if (!cached)
+        for (int u = 0; u < units_; u++) {
+            std::string reply;
+            ok[u] = send(u, "F13", reply) && parseStatus(reply, st[u]);
+            if (clock_) {           // seed the readings
+                Reading& r = readings_[u];
+                r.ok = ok[u];
+                r.polledAt = now_;
+                r.due = false;
+                if (ok[u]) {
+                    r.st = st[u];
+                    r.okAt = now_;
+                }
+            }
+        }
+    return mergeStatus(st, ok);
+}
+
+std::string Mux::mergeStatus(const Status* st, const bool* ok) {
     int first = -1;
-    for (int u = 0; u < units_; u++) {
-        std::string reply;
-        ok[u] = send(u, "F13", reply) && parseStatus(reply, st[u]);
-        if (ok[u] && first < 0) first = u;
-    }
+    for (int u = 0; u < units_ && first < 0; u++)
+        if (ok[u]) first = u;
     if (first < 0) return "";
     int rep = ok[active_] ? active_ : first;
 

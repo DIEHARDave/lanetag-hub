@@ -38,15 +38,40 @@ public:
     int activeUnit() const { return active_; }
     // Bit u set = unit u answered its last command.
     uint32_t presentMask() const { return present_; }
+    int presentCount() const {
+        int n = 0;
+        for (uint32_t m = present_; m; m &= m - 1) n++;
+        return n;
+    }
+
+    // Background status: call often while the host link is idle, with a
+    // millisecond clock. Polls at most one unit's F13 per call (present
+    // units every REFRESH_MS, absent ones every ABSENT_MS, every unit right
+    // after a command that may change state) and returns true if it used
+    // the bus. F13 from the host is then answered from these readings at
+    // once, as fast as a real IFS answers; a host that reads a reply until
+    // a short pause (Zmod: 40 ms) would otherwise take a slow reply as the
+    // answer to its next command. Without readings (no refresh() calls, or
+    // all older than STALE_MS) F13 polls the units directly.
+    bool refresh(uint32_t nowMs);
+    static constexpr uint32_t REFRESH_MS = 250, ABSENT_MS = 3000,
+                              STALE_MS = 2000;
 
 private:
     struct Status {             // one unit's F13 reply
         int state = -1, silk = 0, chan = 0, insert = 0, stall = 0;
         std::string gconfFeed = "00000000", gconfSwitch = "00000000";
     };
+    struct Reading {            // a unit's latest background F13
+        Status st;
+        bool ok = false;        // the last poll got a status
+        bool due = true;        // poll at the next refresh()
+        uint32_t polledAt = 0, okAt = 0;
+    };
 
     bool send(int unit, const std::string& cmd, std::string& reply);
     std::string status();
+    std::string mergeStatus(const Status* st, const bool* ok);
     std::string insertMask();
     std::string broadcast(const std::string& cmd);
     std::string routeChannel(int num, const std::string& line, int chan);
@@ -57,6 +82,10 @@ private:
     int units_;
     int active_ = 0;            // unit of the channel used last
     uint32_t present_ = 0;
+    Reading readings_[MAX_UNITS];
+    uint32_t now_ = 0;
+    bool clock_ = false;        // refresh() has been called
+    int nextPoll_ = 0;
 };
 
 // Helpers, public for the tests.
