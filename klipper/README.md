@@ -60,6 +60,39 @@ toolhead`. Loads stop when it sees filament, unloads end when it clears, and
 AD5X it is the analog sensor's `query_adc` name instead.) The sensor must sit
 after the point where the lanes merge.
 
+## Calibration
+
+**Merge point near the toolhead** (a 4-to-1 or 8-to-1 just above the
+extruder, as on the AD5X): the tuning commands measure everything.
+`IFS_TUNE_LOAD` measures each slot's distance to `head_sensor`, and
+`IFS_TUNE TUBE=1` (two slots with filament) finds the shortest pull-back
+that lets another lane past the merge.
+
+**Merge point far from the toolhead** (a splitter or union somewhere along
+a long tube): measure the path once with a tape and enter it. The tube test
+only shortens the pull-back from its current value, it never finds a
+longer one, and with no sensor at the splitter an automatic search would
+take a full reload per try.
+
+```ini
+[ifs]
+# after the head sensor clears, pull the strand back past the splitter:
+# switch-to-splitter distance plus a margin (default 70)
+retract_length: 1700
+# the IFS feeds/pulls at most this far (default 1000): longer than the
+# longest lane path from the IFS to the head sensor
+load_length: 2000
+eject_length: 2000
+# a pull-back of 1.7 m at 1200 mm/min takes ~85 s (default 60 s)
+unload_timeout: 180
+```
+
+Then run `IFS_TUNE_LOAD`: each slot's load distance is measured from where
+that pull-back parks it. The pull-back is one value for every lane; with
+lanes merging at different points, enter the longest. Every swap moves the
+strand that far both ways, so a splitter near the toolhead makes swaps much
+faster.
+
 ## With AFC
 
 AFC has no IFS unit of its own yet, so this folder brings one:
