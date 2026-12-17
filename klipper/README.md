@@ -6,9 +6,12 @@ talks to the hub's USB port with the IFS module from
 [AFC](https://github.com/AFCProject/AFC-Klipper-Add-On)'s IFS unit can sit
 on top of it.
 
-> **Status:** tested in simulation only: mainline Klipper with this
-> `ifs.py`, the hub simulator and two simulated IFS units
-> (`test/klipper/test_hub_klipper.py`, 13 checks). Not yet on a printer.
+> **Status:** in simulation, mainline Klipper with this `ifs.py`, the hub
+> simulator and two simulated IFS units (`test/klipper/test_hub_klipper.py`,
+> 13 checks). On a printer, status only so far: a FLSun T1 (upstream
+> Klipper, Python 3.13) with the hub on USB and two real IFS units, with
+> AFC on top: 8 lanes, PREP and HelixScreen's lane view right. No filament
+> moved: that T1 has no path from the IFS units.
 
 On Kiln OS this folder is not needed: Kiln ships `ifs.py` (a Kiln build
 with more-than-4-channel support is needed for 8-16 channels).
@@ -57,20 +60,47 @@ reaches the toolhead. Supporting switch sensors needs a change in `ifs.py`
 
 ## With AFC
 
+AFC has no IFS unit of its own yet, so this folder brings one:
+`AFC_IFS.py`, the same file as in
+[zmod_afc_full](https://github.com/DIEHARDave/zmod_afc_full) and
+[KILN_AFC](https://github.com/DIEHARDave/afc-kiln). `install.sh` links it
+when AFC is installed (run it again after installing AFC), and leaves an
+`AFC_IFS.py` alone that it did not put there.
+
+HelixScreen shows more than 4 IFS lanes only through AFC: without AFC it
+reads `[ifs]` as a single 4-slot IFS.
+
+A whole unit, as on the T1 (in its own file under `AFC/`, so it sorts
+after `AFC.cfg`):
+
 ```ini
+[AFC]
+load_to_hub: False              # the IFS keeps its own filament ready
+enable_multiple_mapping: True   # AFC_IFS follows the tool map
+
+[AFC_hub IFS]
+switch_pin: virtual
+afc_bowden_length: 1000
+
 [AFC_IFS IFS]
 hub: IFS
 extruder: extruder
-firmware: ifs                  # or auto: picks it when [ifs] exists
-head_sensor: filament_switch_sensor toolhead
+firmware: kiln                  # the [ifs] module's commands
+head_sensor: filament_switch_sensor filament_sensor   # your toolhead sensor
+
+[AFC_lane lane1]
+unit: IFS:1
+map: T0
+# ... one [AFC_lane laneN] per channel: unit IFS:N, map T(N-1)
 ```
 
-plus one `[AFC_lane laneN]` per channel with `unit: IFS:N`. `firmware: ifs`
-needs the AFC_IFS version with that option (pending upstream); `firmware:
-kiln` is the same backend under its older name.
+`firmware: ifs` (same backend, newer name) needs the AFC_IFS version with
+that option, pending upstream.
 
 ## Files and license
 
 `ifs.py` is Kiln OS's `klipper/extras/ifs.py`, branch `ifs-n-channels`
-(commit 224e8d1), unchanged, under the GNU GPLv3 (`LICENSE` in this
-folder). The rest of LaneTag Hub is also GPLv3.
+(commit 224e8d1), unchanged. `AFC_IFS.py` is AFC's IFS unit as in
+zmod_afc_full and KILN_AFC (it follows AFC v1.3.0); keep the three copies
+identical. Both are under the GNU GPLv3 (`LICENSE` in this folder). The
+rest of LaneTag Hub is also GPLv3.
