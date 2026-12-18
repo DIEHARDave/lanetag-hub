@@ -16,6 +16,10 @@ RP2040, RP2350, SAMD21 and ESP32 boards.
   Just one IFS and one VDS on an AD5X? A USB to RS-485 adapter is simpler,
   see ff-vds's [AD5X: IFS and VDS
   together](https://github.com/DIEHARDave/ff-vds#ad5x-ifs-and-vds-together).
+- **Creality CFS** (status only, XIAO SAMD21): a CFS box as a unit, wired
+  like an IFS unit; the hub addresses it and reads its slots, buffer,
+  measuring wheel, temperature and humidity. Moves are not built yet and
+  it has never run against a real box; see [docs/cfs.md](docs/cfs.md).
 - **BMCU** (experimental, XIAO SAMD21): a BMCU as a unit next to IFS
   units, on its own Bambu-bus firmware (nothing flashed), wired like an
   IFS unit. Bench-tested with a BMCU370C (pull-back to length, confirmed

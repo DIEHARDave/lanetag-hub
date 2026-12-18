@@ -142,13 +142,17 @@ const char* typeWord(UnitType t) {
     case UNIT_IFS: return "ifs";
     case UNIT_BMCU_BAMBU: return "bmcu";
     case UNIT_BMCU_KLIPPER: return "bmcu-klipper";
+    case UNIT_CFS: return "cfs";
     }
     return "unknown";
 }
 
 const char* capsOf(UnitType t) {
-    return t == UNIT_BMCU_BAMBU ? "feed,pull,stop,present,dist"
-                                : "feed,pull,stop,present,clamp";
+    switch (t) {
+    case UNIT_BMCU_BAMBU: return "feed,pull,stop,present,dist";
+    case UNIT_CFS: return "present,dist,buffer";        // moves not built yet
+    default: return "feed,pull,stop,present,clamp";
+    }
 }
 
 }  // namespace
@@ -429,6 +433,8 @@ std::string Native::doMove(const native::Request& r, uint32_t now) {
                              || timeout > 600000))
         return err(r.seq, "bad_arg", "timeout: 1000-600000 ms");
     int u = (n - 1) / UNIT_CHANNELS;
+    if (info_ && info_(u).type == UNIT_CFS)
+        return err(r.seq, "cap", "CFS moves are not built yet (docs/cfs.md)");
     for (int c = 0; c < UNIT_CHANNELS; c++)
         if (moves_[u * UNIT_CHANNELS + c].active)
             return err(r.seq, "busy", fmt("unit %d is moving lane %d", u + 1,

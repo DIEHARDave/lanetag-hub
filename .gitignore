@@ -8,4 +8,5 @@ test/native/mux_test
 test/native/bambu_test
 test/native/bmcu_test
 test/native/native_test
+test/native/cfs_test
 .scratch/

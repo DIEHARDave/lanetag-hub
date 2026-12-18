@@ -41,6 +41,7 @@ local channel `(c − 1) % 4 + 1`.
 | `Z91` | — | board diagnostics: the UART link's last 16 exchanges, `[+<ms since previous> <command> <ms until the reply was out> <reply length>]` |
 | `Z92` | — | board diagnostics: each BMCU unit, `[unit <n>: online <0/1> role <0/1> version <a.b.c.d> <name> filament 0x<bits> use <flag> distance_mm <n> state <FFS_state>]`, then `bus: sent <n> rx_bytes <n> replies <n> last: <hex>` |
 | `Z93` | — | board diagnostics: the last BMCU reply's raw bytes in hex |
+| `Z95` | — | board diagnostics: each CFS unit, `[unit <n>: online <0/1> addr <a> uid <hex> slots 0x<bits> merge 0x<bits> buffer <b> wheel_mm <n> temp <t> humidity <h> box_status 0x<s>]`, then the CFS link's counters (docs/cfs.md) |
 | `Z94` | `<unit> S <type> <hex..>` or `<unit> L <target> <cmd> <hex..>` | bench tool: sends one Bambu bus packet (short, or long from `0x0300`) to the BMCU at unit position `<unit>`, CRCs filled in; answers `Z94 ok. reply: <hex>` or `no reply; raw: <hex>`. It can start motors: see docs/bmcu.md for the requests |
 | other `Z` | — | no reply (`Z3`-`Z6` are kept free for IFS Jacker style peripherals) |
 

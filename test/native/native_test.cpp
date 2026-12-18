@@ -259,6 +259,26 @@ void testPollMode() {
     check(has(g.ask("!7 BYE"), "!7 ok") && !g.nat.session(), "BYE ends the session");
 }
 
+void testCfsLanes() {
+    Bus bus(2);
+    Mux mux(bus, 2);
+    Native nat(mux, bus, "b", "v", [](int u) {
+        Native::UnitInfo i;
+        i.type = u == 1 ? UNIT_CFS : UNIT_IFS;
+        return i;
+    });
+    uint32_t now = 1000;
+    for (int i = 0; i < 60; i++) mux.refresh(now += 10);
+    nat.handle("!1 HELLO wd=5000", now);
+    std::string info = join(nat.handle("!2 INFO", now));
+    check(has(info, "@UNIT n=2 type=cfs lanes=5-8 online=1 caps=present,dist,buffer"),
+          "CFS unit in INFO", info);
+    std::string m = join(nat.handle("!3 MOVE lane=6 d=50", now));
+    check(has(m, "!3 err code=cap"), "CFS moves refused until built", m);
+    check(bus.units[1].log.empty() || bus.units[1].log.back() == "F13",
+          "nothing sent to the CFS for the refused move");
+}
+
 }  // namespace
 
 int main() {
@@ -269,6 +289,7 @@ int main() {
     testFaultAndTimeout();
     testWatchdog();
     testPollMode();
+    testCfsLanes();
     printf("native: %d checks, %d failed\n", checks, failures);
     return failures ? 1 : 0;
 }

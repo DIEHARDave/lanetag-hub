@@ -12,6 +12,7 @@ enum UnitType {
     UNIT_IFS = 0,           // Flashforge IFS on the shared RS-485 IFS bus
     UNIT_BMCU_BAMBU = 1,    // BMCU on stock firmware, Bambu bus (planned)
     UNIT_BMCU_KLIPPER = 2,  // BMCU on BMCU-Klipper firmware (planned)
+    UNIT_CFS = 3,           // Creality CFS box (status only so far, docs/cfs.md)
 };
 
 // One unit, addressed with IFS commands.

@@ -99,7 +99,8 @@
 #endif
 #ifndef UNIT_TYPES
 // Type of unit 1, 2, 3, 4 in channel order (src/units.h): UNIT_IFS, or
-// UNIT_BMCU_BAMBU (a BMCU on stock firmware, boards with HAS_BAMBU_BUS).
+// UNIT_BMCU_BAMBU (a BMCU on stock firmware, boards with HAS_BAMBU_BUS),
+// UNIT_CFS (a Creality CFS box, status only so far: docs/cfs.md).
 // One flag per unit, as a list in a build flag gets cut at its commas:
 // -DUNIT_TYPE_3=UNIT_BMCU_BAMBU. Unit n's transceiver uses EN pin n of
 // IFS_EN_PINS, whatever its type.
@@ -131,6 +132,9 @@
 #endif
 #ifndef BAMBU_REPLY_MS
 #define BAMBU_REPLY_MS 20       // wait this long for a BMCU's reply
+#endif
+#ifndef CFS_BAUD
+#define CFS_BAUD 230400         // Creality CFS bus: 230400 8N1
 #endif
 #ifndef REPLY_GAP_US
 #define REPLY_GAP_US 3000       // a reply ends after this much silence

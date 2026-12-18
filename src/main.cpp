@@ -9,6 +9,7 @@
 
 #include "board.h"
 #include "bmcu.h"
+#include "cfs.h"
 #include "mux.h"
 #include "native.h"
 #include "units.h"
@@ -69,22 +70,24 @@ void sendDone(Stream& port) {
 #endif
 }
 
-// IFS units and BMCUs share the unit UART: the IFS talk at IFS_BAUD 8N1,
-// stock BMCUs at BAMBU_BAUD 8E1. Switch the framing only when the next
-// exchange needs the other one.
-void busFraming(bool bambu) {
+// All units share the unit UART, each type in its own framing: IFS at
+// IFS_BAUD 8N1, stock BMCUs at BAMBU_BAUD 8E1, CFS boxes at CFS_BAUD 8N1.
+// Switch only when the next exchange needs another one.
+enum Framing { FR_IFS, FR_BAMBU, FR_CFS };
+void busFraming(Framing want) {
 #if HAS_BAMBU_BUS
-    static bool isBambu = false;
-    if (bambu == isBambu) return;
-    isBambu = bambu;
+    static Framing now = FR_IFS;
+    if (want == now) return;
+    now = want;
     ifsPort.end();
-    if (bambu) ifsPort.begin(BAMBU_BAUD, SERIAL_8E1);
+    if (want == FR_BAMBU) ifsPort.begin(BAMBU_BAUD, SERIAL_8E1);
+    else if (want == FR_CFS) ifsPort.begin(CFS_BAUD);
     else ifsPort.begin(IFS_BAUD);
     const PinDescription& pin = g_APinDescription[IFS_RX];
     PORT->Group[pin.ulPort].PINCFG[pin.ulPin].bit.PULLEN = 1;  // idle high
     PORT->Group[pin.ulPort].OUTSET.reg = 1ul << pin.ulPin;
 #else
-    (void)bambu;
+    (void)want;
 #endif
 }
 
@@ -111,7 +114,7 @@ public:
 
     bool transact(int unit, const std::string& cmd,
                   std::string& reply) override {
-        busFraming(false);
+        busFraming(FR_IFS);
         while (port_.available()) port_.read();
         direction(unit, EN_TX_LEVEL, EN_RX_LEVEL);
         sendStart(port_);
@@ -176,6 +179,8 @@ static_assert(countType(UNIT_BMCU_KLIPPER) == 0,
 #endif
 static_assert(HAS_BAMBU_BUS || countType(UNIT_BMCU_BAMBU) == 0,
               "this board has no Bambu bus for BMCUs yet (docs/bmcu.md)");
+static_assert(HAS_BAMBU_BUS || countType(UNIT_CFS) == 0,
+              "this board can't switch the unit UART for a CFS yet (docs/cfs.md)");
 
 // Every position's EN, whatever its unit type: the transceivers all share
 // the UART's RX, so each exchange switches all of them (Rs485Bus).
@@ -191,7 +196,7 @@ public:
 
     bool exchange(int index, const std::vector<uint8_t>& packet,
                   bambu::Packet* reply) override {
-        busFraming(true);
+        busFraming(FR_BAMBU);
         while (ifsPort.available()) ifsPort.read();
         direction(index, EN_TX_LEVEL, EN_RX_LEVEL);
         sendStart(ifsPort);
@@ -235,8 +240,48 @@ private:
     }
 };
 BambuRs485 bambuLink;
+
+// CFS boxes on the shared UART at CFS_BAUD 8N1, switched like the others.
+class CfsRs485 : public CfsLink {
+public:
+    bool exchange(int index, const std::vector<uint8_t>& frame, cfs::Frame* reply,
+                  uint32_t timeoutMs) override {
+        busFraming(FR_CFS);
+        while (ifsPort.available()) ifsPort.read();
+        direction(index, EN_TX_LEVEL, EN_RX_LEVEL);
+        sendStart(ifsPort);
+        sent++;
+        ifsPort.write(frame.data(), frame.size());
+        sendDone(ifsPort);
+        bool got = false;
+        if (reply) {
+            direction(index, EN_RX_LEVEL, EN_TX_LEVEL);
+            cfs::Parser parser;
+            uint32_t start = millis();
+            while (!got && millis() - start < timeoutMs) {
+                if (ifsPort.available()) {
+                    rxBytes++;
+                    got = parser.feed(uint8_t(ifsPort.read()), *reply);
+                }
+            }
+            if (got) replies++;
+        }
+        direction(index, EN_TX_LEVEL, EN_TX_LEVEL);
+        return reply ? got : true;
+    }
+    uint32_t nowMs() override { return millis(); }
+    uint32_t sent = 0, rxBytes = 0, replies = 0;      // Z95
+
+private:
+    void direction(int index, int target, int others) {
+        for (int u = 0; u < UNITS; u++)
+            if (enPins[u] >= 0) digitalWrite(enPins[u], u == index ? target : others);
+    }
+};
+CfsRs485 cfsLink;
 #endif
 UnitDriver* bmcuUnits[MAX_UNITS] = {};
+UnitDriver* cfsUnits[MAX_UNITS] = {};
 
 MixedBus bus;
 Mux mux_(bus, UNITS);
@@ -254,6 +299,13 @@ void setupUnits() {
 #if HAS_BAMBU_BUS
             bmcuUnits[u] = new BmcuUnit(bambuLink, u);
             bus.set(u, bmcuUnits[u]);
+#endif
+            break;
+        case UNIT_CFS:
+#if HAS_BAMBU_BUS
+            // One box per position, at address 1 on its own transceiver
+            cfsUnits[u] = new CfsUnit(cfsLink, u, 1);
+            bus.set(u, cfsUnits[u]);
 #endif
             break;
         case UNIT_BMCU_KLIPPER:
@@ -291,6 +343,7 @@ std::string traceDump();
 std::string bmcuStatus();
 std::string bmcuReply();
 std::string bmcuRaw(const std::string& line);
+std::string cfsStatus();
 
 // `cmd` with any whitespace around or inside it.
 bool isCmd(const std::string& s, const char* cmd) {
@@ -375,6 +428,7 @@ private:
                            : isCmd(line_, "Z92") ? bmcuStatus()
                            : isCmd(line_, "Z93") ? bmcuReply()
                            : startsCmd(line_, "Z94") ? bmcuRaw(line_)
+                           : isCmd(line_, "Z95") ? cfsStatus()
                                                  : mux_.handle(line_);
         Trace& tr = trace[traced++ % TRACE];
         tr.at = t0;
@@ -545,6 +599,40 @@ std::string bmcuRaw(const std::string& line) {
     (void)line;
     return "Z94 ok. no Bambu bus";
 #endif
+}
+
+// Z95: each CFS unit as the hub sees it: online, address, uid, slot and
+// merge sensor bits, buffer, measuring wheel, temperature, humidity; then
+// the CFS link's counters.
+std::string cfsStatus() {
+    std::string out = "Z95 ok.";
+#if HAS_BAMBU_BUS
+    char b[200];
+    for (int u = 0; u < UNITS; u++) {
+        if (unitTypes[u] != UNIT_CFS || !cfsUnits[u]) continue;
+        const CfsUnit& c = *static_cast<CfsUnit*>(cfsUnits[u]);
+        std::string uid;
+        for (uint8_t x : c.uid()) {
+            char h[3];
+            snprintf(h, sizeof h, "%02x", x);
+            uid += h;
+        }
+        snprintf(b, sizeof b, " [unit %d: online %d addr %u uid %s slots 0x%x merge 0x%x "
+                 "buffer %d wheel_mm %ld temp %d humidity %d box_status 0x%02x]", u + 1,
+                 c.online(), c.address(), uid.empty() ? "-" : uid.c_str(), c.material(),
+                 c.connected(), c.buffer(), c.wheelKnown() ? long(c.wheelMm()) : -1L,
+                 c.temperature(), c.humidity(), c.boxStatus());
+        out += b;
+    }
+    if (out != "Z95 ok.") {
+        snprintf(b, sizeof b, " bus: sent %lu rx_bytes %lu replies %lu",
+                 (unsigned long)cfsLink.sent, (unsigned long)cfsLink.rxBytes,
+                 (unsigned long)cfsLink.replies);
+        out += b;
+    }
+#endif
+    if (out == "Z95 ok.") out += " no CFS units";
+    return out;
 }
 
 // Z91: the UART link's last exchanges: ms since the previous one, command,
