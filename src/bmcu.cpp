@@ -151,12 +151,20 @@ void BmcuUnit::poll() {
         link_.exchange(index_, bmcu::heartbeat(), nullptr);
         lastBeat_ = now;
         beatYet_ = true;
-        if (move_ == IDLE) {
+        if (move_ == IDLE && assist_ == A_ON) {
+            // Keep the channel in use, as a printer does while printing.
+            send(bmcu::ST_USE, bmcu::MO_USE, uint8_t(assistCh_ - 1));
+        } else if (move_ == IDLE && assist_ == A_OFF) {
             query(selected_ ? uint8_t(selected_ - 1) : 0);
             // Never let a motor run that the hub did not start (a BMCU that
             // lost its role and came back, a stop that did not take).
             if (online_ && use_ == bmcu::USE_MOVING) stop(state_);
         }
+    }
+    if (move_ == IDLE && assist_ == A_ASKED && now - assistAt_ >= STAGE_MS) {
+        // "before use" went out a poll ago: now "in use"
+        if (send(bmcu::ST_USE, bmcu::MO_USE, uint8_t(assistCh_ - 1))) assist_ = A_ON;
+        assistAt_ = now;
     }
     if (move_ == IDLE || now - lastMovePoll_ < MOVE_POLL_MS) return;
     lastMovePoll_ = now;
@@ -222,11 +230,39 @@ void BmcuUnit::poll() {
     if (moved + STOP_EARLY_MM >= target_) {
         total_[moveCh_ - 1] += moved;
         stop(STATE_READY);
-    } else if (now - lastProgress_ > STALL_MS) {
+    } else if (now - lastProgress_ > ARRIVE_MS) {
+        // The BMCU stops feeding when its outlet feels pressure: the strand
+        // met something (the extruder's gears, on a load). Not a stall: the
+        // move is over, and the channel assists so the extruder can pull.
         total_[moveCh_ - 1] += moved;
-        stall_ |= 1 << (moveCh_ - 1);
-        stop(STATE_FAULT);      // stalled, as an IFS reports it
+        arrive();
     }
+}
+
+void BmcuUnit::arrive() {
+    move_ = IDLE;
+    state_ = STATE_READY;
+    heldCh_ = assistCh_ = moveCh_;
+    send(bmcu::ST_PREPULL, bmcu::MO_BEFORE_USE, uint8_t(moveCh_ - 1));
+    assist_ = A_ASKED;
+    assistAt_ = link_.nowMs();
+}
+
+void BmcuUnit::assist(bool on) {
+    if (on) {
+        if (!heldCh_ || assist_ != A_OFF) return;
+        assistCh_ = heldCh_;
+        if (send(bmcu::ST_USE, bmcu::MO_USE, uint8_t(assistCh_ - 1))) {
+            assist_ = A_ON;
+        } else {
+            assist_ = A_ASKED;      // again at the next poll
+            assistAt_ = link_.nowMs();
+        }
+        return;
+    }
+    if (assist_ == A_OFF) return;
+    send(bmcu::ST_USE, bmcu::MO_UNASSIST, uint8_t(assistCh_ - 1));
+    assist_ = A_OFF;
 }
 
 void BmcuUnit::startMove(Move m, int ch, float mm) {
@@ -245,12 +281,16 @@ void BmcuUnit::startMove(Move m, int ch, float mm) {
 // not, the role may have been lost (the BMCU then ignores motion requests,
 // stop included): ask for it again and stop once more.
 bool BmcuUnit::stopConfirmed() {
+    assist(false);
     for (int attempt = 0; attempt < 3; attempt++) {
         if (attempt) {
             bambu::Packet reply;
             link_.exchange(index_, bmcu::versionRequest(seq_++), &reply);
         }
-        if (send(bmcu::ST_STOP, 0x00, bmcu::NO_CHANNEL) && use_ == bmcu::USE_IDLE)
+        // A held channel stays "in use" (the BMCU ignores this stop then):
+        // stopped is anything but moving.
+        if (send(bmcu::ST_STOP, 0x00, bmcu::NO_CHANNEL)
+                && (use_ == bmcu::USE_IDLE || (heldCh_ && use_ != bmcu::USE_MOVING)))
             return true;
     }
     return false;
@@ -293,8 +333,9 @@ bool BmcuUnit::command(const std::string& line, std::string& reply) {
         stall_ = 0;
         reply = "F15 ok.";
         break;
-    case 18:
+    case 18:                        // release: a held channel assists
         if (move_ != IDLE) stop(STATE_READY);
+        assist(true);
         reply = "F18 ok";
         break;
     case 112:
@@ -331,14 +372,17 @@ bool BmcuUnit::command(const std::string& line, std::string& reply) {
             reply = fmt("F%d ok. FFS channel not exist.", f);
             break;
         }
-        if (f == 39) {              // release: nothing clamps on a BMCU
+        if (f == 39) {              // release: a held channel assists
             if (move_ != IDLE) stop(STATE_READY);
+            if (ch == heldCh_) assist(true);
             reply = fmt("F39 ok. FFS channel %d release.", ch);
             break;
         }
         selected_ = ch;
         float mm = fabsf(float(param(line, 'L', 100)));
         bool feed = f == 10;
+        assist_ = A_OFF;            // a feed or a pull takes the channel over
+        heldCh_ = 0;
         if (feed) {
             if (!send(bmcu::ST_MOVE, bmcu::MO_FEED, uint8_t(ch - 1)))
                 return false;

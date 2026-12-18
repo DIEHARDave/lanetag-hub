@@ -29,7 +29,9 @@ void check(bool ok, const char* what, const std::string& got = "") {
 // ---- the simulated BMCU -----------------------------------------------------
 
 struct FakeBmcu : BambuLink {
-    enum Motion { IDLE, FEED, USE, PREPULL, PULL };
+    // USE is "in use" (on_use: the firmware's pressure control feeds as the
+    // extruder pulls); BEFORE "before use" (09 7F); HOLD "stop in use" (07 00).
+    enum Motion { IDLE, FEED, USE, PREPULL, PULL, BEFORE, HOLD };
     uint32_t clock = 1000;
     uint16_t role = 0;                  // 0, 0x0700, 0x1200
     uint32_t lastBeat = 0;
@@ -40,6 +42,9 @@ struct FakeBmcu : BambuLink {
     float meters[4] = {};
     float speed = 30;                   // mm/s while a motor runs
     float pullMm = 95, pulled = 0;      // the firmware's pull-back length
+    float wall = 1e9f;                  // meters: a feed stops here (the gears)
+    float extruder = 0;                 // mm/s the extruder pulls the strand
+    int beforeAsks = 0;
     uint8_t seq = 0;
     int heartbeats = 0, versionAsks = 0, motionAsks = 0, pullAsks = 0;
     int dropReplies = 0;                // skip this many motion replies
@@ -57,9 +62,15 @@ struct FakeBmcu : BambuLink {
                 continue;
             }
             for (int c = 0; c < 4; c++) {
-                if (motion[c] == IDLE || motion[c] == USE || motion[c] == PREPULL || jammed
-                        || !(present >> c & 1))
+                if (motion[c] == USE && extruder > 0) {  // assist follows the pull
+                    float d = extruder * 0.010f / 1000.f;
+                    meters[c] += d;
+                    wall += d;
                     continue;
+                }
+                if (motion[c] != FEED && motion[c] != PULL) continue;
+                if (jammed || !(present >> c & 1)) continue;
+                if (motion[c] == FEED && meters[c] >= wall) continue;  // pressure
                 float d = speed * 0.010f / 1000.f;      // meters per 10 ms
                 meters[c] += motion[c] == FEED ? d : -d;
                 if (motion[c] == PULL && (pulled += d * 1000.f) >= pullMm)
@@ -80,7 +91,8 @@ struct FakeBmcu : BambuLink {
         uint8_t use = 0;
         for (Motion m : motion)
             if (m == FEED || m == PULL) use = 2;
-            else if ((m == USE || m == PREPULL) && use == 0) use = 4;
+            else if ((m == USE || m == PREPULL || m == BEFORE || m == HOLD) && use == 0)
+                use = 4;
         // BMCU370C: the block is about the channel in use, or idle (0xFF,
         // distance 0) when none is; byte 12 echoes the request.
         uint8_t blk = 0xFF;
@@ -165,12 +177,26 @@ struct FakeBmcu : BambuLink {
             current = ch;
             motion[ch] = FEED;
         } else if (ch < 4 && st == 0x07 && fl == 0x7F) {
+            // from a feed only after 15 s (the firmware's wait): "before
+            // use" first
             current = ch;
-            if (motion[ch] == IDLE) motion[ch] = USE;
+            if (motion[ch] == IDLE || motion[ch] == BEFORE || motion[ch] == HOLD)
+                motion[ch] = USE;
+        } else if (ch < 4 && st == 0x07 && fl == 0x00) {
+            if (ch == current && (motion[ch] == USE || motion[ch] == BEFORE))
+                motion[ch] = HOLD;
+        } else if (ch < 4 && st == 0x09 && fl == 0x7F) {
+            beforeAsks++;
+            if (motion[ch] == FEED || motion[ch] == BEFORE) {
+                current = ch;
+                motion[ch] = BEFORE;
+            }
         } else if (ch < 4 && st == 0x09 && fl == 0x3F) {
-            if (ch == current && motion[ch] == USE) motion[ch] = PREPULL;
+            if (ch == current && (motion[ch] == USE || motion[ch] == HOLD))
+                motion[ch] = PREPULL;
         } else if (ch == 0xFF && st != 0x03 && st != 0x01
-                   && motion[current] != USE && motion[current] != PREPULL) {
+                   && motion[current] != USE && motion[current] != PREPULL
+                   && motion[current] != BEFORE && motion[current] != HOLD) {
             for (Motion& m : motion) m = IDLE;     // stop (ends a pull too)
         }   // 03 00 FF in this type: ignored (no pull) on the BMCU370C
         if (out) *out = reply(ch);
@@ -301,16 +327,72 @@ void testStopAndStall() {
     check(f.motion[0] == FakeBmcu::IDLE && ffsState(ask(u, "F13")) == 5,
           "F112 stops the motor at once");
 
+    // A pull that makes no progress is still a stall
     f.jammed = true;
-    ask(u, "F10 C1 L300");
-    run(f, u, 3500);
+    ask(u, "F11 C1 L300");
+    run(f, u, 3800);
     std::string st = ask(u, "F13");
-    check(ffsState(st) == 0x7f, "no progress for 3 s: fault", st);
+    check(ffsState(st) == 0x7f, "pull with no progress for 3 s: fault", st);
     check(st.find("stall_state: 1") != std::string::npos, "stall bit of channel 1", st);
-    check(f.motion[0] == FakeBmcu::IDLE, "motor stopped on the fault");
     check(ask(u, "F112") == "F112 ok. error.", "F112 in fault says error");
     check(ask(u, "F10 C1 L10") == "F10 ok. FFS not ready.", "no move while faulted");
     check(ask(u, "F15") == "F15 ok." && ffsState(ask(u, "F13")) == 5, "F15 clears it");
+}
+
+// The T1 case: the BMCU feeds to the extruder's gears and stops on its
+// outlet pressure; the extruder must then pull the strand on to its switch.
+void testArriveAndAssist() {
+    FakeBmcu f;
+    BmcuUnit u(f, 0);
+    ask(u, "F13");
+    f.wall = f.meters[0] + 0.200f;              // gears 200 mm on
+    ask(u, "F10 C1 L1600");
+    run(f, u, 9000);
+    std::string st = ask(u, "F13");
+    check(ffsState(st) == 5, "a feed that met the gears ends ready, not faulted", st);
+    check(st.find("stall_state: 0") != std::string::npos, "no stall bit", st);
+    check(f.beforeAsks >= 1, "\"before use\" sent after the feed");
+    check(f.motion[0] == FakeBmcu::USE && u.assisting() == 1, "channel 1 assists");
+    float at = f.meters[0];
+    f.extruder = 25;                            // the extruder pulls 25 mm/s
+    run(f, u, 1000);
+    f.extruder = 0;
+    check(f.meters[0] - at > 0.020f, "the strand follows the extruder's pull");
+    check(u.assisting() == 1, "still assisting after a second of polls");
+
+    // STOP leaves assist (the BMCU ignores the plain stop then): held, no fault
+    check(ask(u, "F112") == "F112 ok. yes.", "F112 while assisting");
+    check(f.motion[0] == FakeBmcu::HOLD && u.assisting() == 0, "F112 holds, no assist");
+    check(ffsState(ask(u, "F13")) == 5, "and the unit stays ready");
+    // RELEASE of that lane assists again; of another lane, no
+    ask(u, "F39 C2");
+    check(u.assisting() == 0, "F39 of another channel: no assist");
+    ask(u, "F39 C1");
+    check(f.motion[0] == FakeBmcu::USE && u.assisting() == 1, "F39 C1: assists again");
+
+    // A pull from assist works and ends the hold
+    ask(u, "F11 C1 L50");
+    run(f, u, 5000);
+    check(f.pullAsks >= 1 && ffsState(ask(u, "F13")) == 5, "pull from assist", ask(u, "F13"));
+    check(u.assisting() == 0, "no assist after the pull");
+    ask(u, "F18");
+    check(u.assisting() == 0 && f.motion[0] != FakeBmcu::USE,
+          "F18 after a pull: nothing held, no assist");
+}
+
+// A feed that reaches its length in free air must not assist: with nothing
+// holding the strand, the BMCU would feed on and on.
+void testFreeFeedNoAssist() {
+    FakeBmcu f;
+    BmcuUnit u(f, 0);
+    ask(u, "F13");
+    ask(u, "F10 C1 L50");
+    run(f, u, 4000);
+    check(f.motion[0] == FakeBmcu::IDLE && u.assisting() == 0, "free feed: stopped, no assist");
+    ask(u, "F39 C1");
+    ask(u, "F18");
+    run(f, u, 1000);
+    check(f.motion[0] == FakeBmcu::IDLE && u.assisting() == 0, "release after a free feed: no assist");
 }
 
 void testRefusalsAndSelect() {
@@ -427,6 +509,8 @@ int main() {
     testLoadStopsAtLength();
     testUnload();
     testStopAndStall();
+    testArriveAndAssist();
+    testFreeFeedNoAssist();
     testRefusalsAndSelect();
     testOffline();
     testSafetyStops();

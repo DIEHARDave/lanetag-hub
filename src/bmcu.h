@@ -28,10 +28,16 @@ constexpr uint8_t T_MOTION = bambu::T_MOTION, T_HEARTBEAT = bambu::T_HEARTBEAT;
 //   pull:      pullRequest(), a short type 0x03 packet: pull the channel
 //              in use back by the firmware's own length (~96 mm on the
 //              bench), then idle
-//   stop:      00 00 FF  every channel idle (not one in use)
+//   stop:      00 00 FF  every channel idle (ignored while one is in use)
+//   assist:    09 7F c, then 07 7F c: "before use" and "in use" after a
+//              feed: the BMCU's pressure control feeds as the extruder
+//              pulls (a stopped feed holds the strand; the extruder can't
+//              pull it). With nothing holding the strand it feeds on and
+//              on: only after a feed that stopped against something.
+//   unassist:  07 00 c   in use, no assist (holds the strand)
 constexpr uint8_t ST_MOVE = 0x03, MO_FEED = 0x00;
-constexpr uint8_t ST_USE = 0x07, MO_USE = 0x7F;
-constexpr uint8_t ST_PREPULL = 0x09, MO_PREPULL = 0x3F;
+constexpr uint8_t ST_USE = 0x07, MO_USE = 0x7F, MO_UNASSIST = 0x00;
+constexpr uint8_t ST_PREPULL = 0x09, MO_PREPULL = 0x3F, MO_BEFORE_USE = 0x7F;
 constexpr uint8_t ST_STOP = 0x00, NO_CHANNEL = 0xFF;
 // Reply use flag: 0 idle, 2 feeding or pulling back, 4 in use.
 constexpr uint8_t USE_IDLE = 0x00, USE_MOVING = 0x02;
@@ -90,6 +96,9 @@ public:
     static constexpr uint32_t OFFLINE_MS = 1000;     // and this long silent
     static constexpr uint32_t MOVE_SILENT_MS = 1500; // a move gives up
     static constexpr float STOP_EARLY_MM = 0;   // run-on after stop (bench)
+    // A feed with no progress this long has met something (the BMCU stops
+    // feeding on its outlet's pressure, e.g. at the extruder's gears).
+    static constexpr uint32_t ARRIVE_MS = 1500;
 
     bool online() const { return online_; }
     bool roleSet() const { return roleSet_; }
@@ -98,6 +107,7 @@ public:
     float meters() const { return lastM_; }    // last distance counter read
     uint8_t use() const { return use_; }       // last reply's use flag
     int state() const { return state_; }
+    int assisting() const { return assist_ == A_ON ? assistCh_ : 0; }  // 1-4
 
 private:
     enum Move { IDLE, FEED, PULL };
@@ -113,6 +123,8 @@ private:
     bool send(uint8_t status, uint8_t flags, uint8_t channel);
     void startMove(Move m, int ch, float mm);
     void stop(int state);
+    void arrive();                      // a feed met something: assist
+    void assist(bool on);               // the held channel (heldCh_)
     bool stopConfirmed();
     std::string statusLine() const;
 
@@ -138,5 +150,11 @@ private:
     int moveCh_ = 0;            // 1-4
     float target_ = 0, startM_ = 0, lastM_ = 0, movedAtProgress_ = 0;
     uint32_t lastProgress_ = 0;
+    // Assist: off, asked ("before use" sent, "in use" next poll), on.
+    enum Assist { A_OFF, A_ASKED, A_ON };
+    Assist assist_ = A_OFF;
+    int assistCh_ = 0;          // 1-4, the channel assisting
+    int heldCh_ = 0;            // 1-4, the channel whose feed met something
+    uint32_t assistAt_ = 0;
     float total_[4] = {};       // mm moved per channel (F21 "silk")
 };
