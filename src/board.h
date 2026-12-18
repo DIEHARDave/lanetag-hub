@@ -51,12 +51,9 @@
 #define HOST_TX 4
 #define HOST_RX 5
 #define HOST_EN 8
-// BMCUs on stock firmware (UNIT_BMCU_BAMBU): their bus on SERCOM0 = D10
-// (TX) / D9 (RX); each BMCU's transceiver EN is its unit's EN pin.
+// BMCUs on stock firmware (UNIT_BMCU_BAMBU) share the IFS UART and take
+// any unit position: the hub switches to Bambu bus framing to talk to them.
 #define HAS_BAMBU_BUS 1
-#define BAMBU_SERCOM SERCOM0
-#define BAMBU_TX 10
-#define BAMBU_RX 9
 
 #elif defined(LANETAG_BOARD_ESP32_C3)
 // ESP32-C3 SuperMini / DevKitM. USB is the built-in USB Serial/JTAG, so

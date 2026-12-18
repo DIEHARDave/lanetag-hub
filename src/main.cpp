@@ -27,10 +27,6 @@ Uart& ifsPort = IFS_SERIAL;
 // TX on pad 0, RX on pad 1.
 Uart hostPort(&sercom2, HOST_RX, HOST_TX, SERCOM_RX_PAD_1, UART_TX_PAD_0);
 #endif
-#if HAS_BAMBU_BUS
-// BMCUs on stock firmware: SERCOM0 on D10 (TX, pad 2) / D9 (RX, pad 1).
-Uart bambuPort(&sercom0, BAMBU_RX, BAMBU_TX, SERCOM_RX_PAD_1, UART_TX_PAD_2);
-#endif
 #else
 HardwareSerial ifsPort(IFS_UART_NUM);
 #if HOST_HAS_UART
@@ -45,9 +41,6 @@ Sercom* sercomOf(Stream& port) {
     if (&port == &ifsPort) return IFS_SERCOM;
 #if HOST_HAS_UART
     if (&port == &hostPort) return HOST_SERCOM;
-#endif
-#if HAS_BAMBU_BUS
-    if (&port == &bambuPort) return BAMBU_SERCOM;
 #endif
     return nullptr;             // USB
 }
@@ -68,12 +61,33 @@ void sendDone(Stream& port) {
 #if defined(ARDUINO_ARCH_SAMD)
     // The SAMD core's flush returns as soon as the last byte has left the
     // data register, while it is still shifting out: wait for TXC too.
-    if (Sercom* s = sercomOf(port))
-        while (!s->USART.INTFLAG.bit.TXC) {}
+    if (Sercom* s = sercomOf(port)) {
+        uint32_t t0 = micros();     // bounded: never hang the loop here
+        while (!s->USART.INTFLAG.bit.TXC && micros() - t0 < 20000) {}
+    }
 #endif
 }
 
-// The IFS units, one RS-485 transceiver each, all on one UART. With DE and
+// IFS units and BMCUs share the unit UART: the IFS talk at IFS_BAUD 8N1,
+// stock BMCUs at BAMBU_BAUD 8E1. Switch the framing only when the next
+// exchange needs the other one.
+void busFraming(bool bambu) {
+#if HAS_BAMBU_BUS
+    static bool isBambu = false;
+    if (bambu == isBambu) return;
+    isBambu = bambu;
+    ifsPort.end();
+    if (bambu) ifsPort.begin(BAMBU_BAUD, SERIAL_8E1);
+    else ifsPort.begin(IFS_BAUD);
+    const PinDescription& pin = g_APinDescription[IFS_RX];
+    PORT->Group[pin.ulPort].PINCFG[pin.ulPin].bit.PULLEN = 1;  // idle high
+    PORT->Group[pin.ulPort].OUTSET.reg = 1ul << pin.ulPin;
+#else
+    (void)bambu;
+#endif
+}
+
+// The units, one RS-485 transceiver each, all on one UART. With DE and
 // RE tied to one EN pin, a transceiver either drives its unit's bus (and
 // leaves RO floating) or listens (and drives RO). So that only one RO ever
 // drives the shared RX line:
@@ -96,6 +110,7 @@ public:
 
     bool transact(int unit, const std::string& cmd,
                   std::string& reply) override {
+        busFraming(false);
         while (port_.available()) port_.read();
         direction(unit, EN_TX_LEVEL, EN_RX_LEVEL);
         sendStart(port_);
@@ -161,53 +176,62 @@ static_assert(countType(UNIT_BMCU_KLIPPER) == 0,
 static_assert(HAS_BAMBU_BUS || countType(UNIT_BMCU_BAMBU) == 0,
               "this board has no Bambu bus for BMCUs yet (docs/bmcu.md)");
 
-int ifsEn[MAX_UNITS];           // EN of IFS unit i (filled by setupUnits)
-Rs485Bus ifsBus(ifsPort, ifsEn, countType(UNIT_IFS));
+// Every position's EN, whatever its unit type: the transceivers all share
+// the UART's RX, so each exchange switches all of them (Rs485Bus).
+Rs485Bus ifsBus(ifsPort, enPins, UNITS);
 IfsUnit* ifsUnits[MAX_UNITS] = {};
 
 #if HAS_BAMBU_BUS
-// The BMCUs, one RS-485 transceiver each on one UART, switched like the
-// IFS units' (only one RO drives RX). The hub is the bus master: a packet
-// out, then the reply until the parser has a whole one.
+// The BMCUs, on the units' shared UART and transceivers (switched like the
+// IFS units', only one RO drives RX), in Bambu bus framing. The hub is the
+// bus master: a packet out, then the reply until the parser has a whole one.
 class BambuRs485 : public BambuLink {
 public:
-    void begin() {
-        for (int i = 0; i < count_; i++) {
-            pinMode(en_[i], OUTPUT);
-            digitalWrite(en_[i], EN_TX_LEVEL);
-        }
-    }
-    void add(int en) { en_[count_++] = en; }
 
     bool exchange(int index, const std::vector<uint8_t>& packet,
                   bambu::Packet* reply) override {
-        while (bambuPort.available()) bambuPort.read();
+        busFraming(true);
+        while (ifsPort.available()) ifsPort.read();
         direction(index, EN_TX_LEVEL, EN_RX_LEVEL);
-        sendStart(bambuPort);
-        bambuPort.write(packet.data(), packet.size());
-        sendDone(bambuPort);
+        sendStart(ifsPort);
+        sent++;
+        ifsPort.write(packet.data(), packet.size());
+        sendDone(ifsPort);
         bool got = false;
         if (reply) {
             direction(index, EN_RX_LEVEL, EN_TX_LEVEL);
             bambu::Parser parser;
+            replyLen = 0;
             uint32_t start = millis();
             while (!got && millis() - start < BAMBU_REPLY_MS) {
-                if (bambuPort.available())
-                    got = parser.feed(uint8_t(bambuPort.read()), *reply);
+                if (ifsPort.available()) {
+                    uint8_t c = uint8_t(ifsPort.read());
+                    last[rxBytes++ % sizeof last] = c;
+                    if (replyLen < sizeof replyRaw) replyRaw[replyLen++] = c;
+                    got = parser.feed(c, *reply);
+                }
             }
+            if (got) replies++;
         }
         direction(index, EN_TX_LEVEL, EN_TX_LEVEL);
         return reply ? got : true;
     }
     uint32_t nowMs() override { return millis(); }
 
+    // Z92 wire counters: packets sent, bytes heard in reply windows, good
+    // replies, and the last bytes heard (no bytes = nothing reaches RX;
+    // bytes but no replies = A/B swapped or wrong baud/framing).
+    uint32_t sent = 0, rxBytes = 0, replies = 0;
+    uint8_t last[16] = {};
+    uint8_t replyRaw[72] = {};      // the last exchange's reply bytes (Z93)
+    size_t replyLen = 0;
+
 private:
+    // index is the unit's position; every position's transceiver switches.
     void direction(int index, int target, int others) {
-        for (int i = 0; i < count_; i++)
-            digitalWrite(en_[i], i == index ? target : others);
+        for (int u = 0; u < UNITS; u++)
+            if (enPins[u] >= 0) digitalWrite(enPins[u], u == index ? target : others);
     }
-    int en_[MAX_UNITS] = {};
-    int count_ = 0;
 };
 BambuRs485 bambuLink;
 #endif
@@ -218,18 +242,16 @@ Mux mux_(bus, UNITS);
 
 // Unit drivers in channel order; each takes the next slot on its bus.
 void setupUnits() {
-    int ifsIndex = 0, bmcuIndex = 0;
+
     for (int u = 0; u < UNITS; u++) {
         switch (unitTypes[u]) {
         case UNIT_IFS:
-            ifsEn[ifsIndex] = enPins[u];
-            ifsUnits[u] = new IfsUnit(ifsBus, ifsIndex++);
+            ifsUnits[u] = new IfsUnit(ifsBus, u);
             bus.set(u, ifsUnits[u]);
             break;
         case UNIT_BMCU_BAMBU:
 #if HAS_BAMBU_BUS
-            bambuLink.add(enPins[u]);
-            bmcuUnits[u] = new BmcuUnit(bambuLink, bmcuIndex++);
+            bmcuUnits[u] = new BmcuUnit(bambuLink, u);
             bus.set(u, bmcuUnits[u]);
 #endif
             break;
@@ -237,7 +259,6 @@ void setupUnits() {
             break;              // refused at build time until implemented
         }
     }
-    (void)bmcuIndex;
 }
 
 // One link to the printer. A command ends at '\n' or, like the IFS's own
@@ -246,6 +267,8 @@ void setupUnits() {
 std::string linkStats();
 std::string traceDump();
 std::string bmcuStatus();
+std::string bmcuReply();
+std::string bmcuRaw(const std::string& line);
 
 // `cmd` with any whitespace around or inside it.
 bool isCmd(const std::string& s, const char* cmd) {
@@ -253,6 +276,15 @@ bool isCmd(const std::string& s, const char* cmd) {
     for (char c : s)
         if (!isspace((unsigned char)c)) w += c;
     return w == cmd;
+}
+
+// The line's first word is `cmd` (arguments may follow).
+bool startsCmd(const std::string& s, const char* cmd) {
+    size_t i = 0;
+    while (i < s.size() && isspace((unsigned char)s[i])) i++;
+    size_t n = strlen(cmd);
+    return s.compare(i, n, cmd) == 0
+        && (i + n == s.size() || isspace((unsigned char)s[i + n]));
 }
 
 class HostLink {
@@ -311,6 +343,8 @@ private:
         std::string text = isCmd(line_, "Z90")   ? linkStats()
                            : isCmd(line_, "Z91") ? traceDump()
                            : isCmd(line_, "Z92") ? bmcuStatus()
+                           : isCmd(line_, "Z93") ? bmcuReply()
+                           : startsCmd(line_, "Z94") ? bmcuRaw(line_)
                                                  : mux_.handle(line_);
         Trace& tr = trace[traced++ % TRACE];
         tr.at = t0;
@@ -374,7 +408,7 @@ std::string linkStats() {
 
 // Z92: each BMCU unit as the hub sees it: online, AMS lite role, version
 // reply (number and name), filament bits, last distance counter in mm (as
-// the BMCU sends it: negated in the AMS lite role), FFS_state.
+// the BMCU sends it), use flag (0 idle, 2 moving, 4 in use), FFS_state.
 std::string bmcuStatus() {
     std::string out = "Z92 ok.";
 #if HAS_BAMBU_BUS
@@ -384,15 +418,95 @@ std::string bmcuStatus() {
         const BmcuUnit& m = *static_cast<BmcuUnit*>(bmcuUnits[u]);
         const bmcu::Version& v = m.version();
         snprintf(b, sizeof b, " [unit %d: online %d role %d version %u.%u.%u.%u %s "
-                 "filament 0x%x distance_mm %ld state %d]", u + 1, m.online(), m.roleSet(),
+                 "filament 0x%x use %u distance_mm %ld state %d]", u + 1, m.online(), m.roleSet(),
                  v.number[3], v.number[2], v.number[1], v.number[0],
-                 v.name.empty() ? "-" : v.name.c_str(), m.present(),
+                 v.name.empty() ? "-" : v.name.c_str(), m.present(), m.use(),
                  long(m.meters() * 1000), m.state());
         out += b;
+    }
+    if (out != "Z92 ok.") {
+        snprintf(b, sizeof b, " bus: sent %lu rx_bytes %lu replies %lu last:",
+                 (unsigned long)bambuLink.sent, (unsigned long)bambuLink.rxBytes,
+                 (unsigned long)bambuLink.replies);
+        out += b;
+        uint32_t n = bambuLink.rxBytes < sizeof bambuLink.last ? bambuLink.rxBytes
+                                                               : sizeof bambuLink.last;
+        for (uint32_t i = 0; i < n; i++) {
+            snprintf(b, sizeof b, " %02x",
+                     bambuLink.last[(bambuLink.rxBytes - n + i) % sizeof bambuLink.last]);
+            out += b;
+        }
     }
 #endif
     if (out == "Z92 ok.") out += " no BMCU units";
     return out;
+}
+
+// Z93: the raw bytes of the last BMCU reply, in hex (for reply layouts that
+// differ from the stock firmware's).
+std::string bmcuReply() {
+    std::string out = "Z93 ok.";
+#if HAS_BAMBU_BUS
+    char b[8];
+    for (size_t i = 0; i < bambuLink.replyLen; i++) {
+        snprintf(b, sizeof b, " %02x", bambuLink.replyRaw[i]);
+        out += b;
+    }
+#endif
+    return out;
+}
+
+// Z94 <unit> S <type> <hex data...>         short packet
+// Z94 <unit> L <target> <cmd> <hex data...> long packet (source 0x0300)
+// Sends one Bambu packet to the BMCU at unit position <unit> (1-4), CRCs
+// filled in, and answers with the reply's bytes (bench work on firmware
+// builds that differ from the stock one; the driver's own polling goes on).
+std::string bmcuRaw(const std::string& line) {
+#if HAS_BAMBU_BUS
+    std::vector<std::string> w;
+    size_t i = 0;
+    while (i < line.size()) {
+        while (i < line.size() && isspace((unsigned char)line[i])) i++;
+        size_t j = i;
+        while (j < line.size() && !isspace((unsigned char)line[j])) j++;
+        if (j > i) w.push_back(line.substr(i, j - i));
+        i = j;
+    }
+    if (w.size() < 4) return "Z94 ok. usage: Z94 <unit> S <type> <hex..> | L <target> <cmd> <hex..>";
+    int unit = atoi(w[1].c_str()) - 1;
+    if (unit < 0 || unit >= UNITS || unitTypes[unit] != UNIT_BMCU_BAMBU)
+        return "Z94 ok. no BMCU at that unit";
+    bambu::Packet p;
+    size_t at;
+    if (toupper((unsigned char)w[2][0]) == 'L') {
+        if (w.size() < 5) return "Z94 ok. long needs <target> <cmd>";
+        static uint16_t seq = 0x100;
+        p.isLong = true;
+        p.flag = 0x05;
+        p.seq = seq++;
+        p.target = uint16_t(strtoul(w[3].c_str(), nullptr, 16));
+        p.source = 0x0300;
+        p.cmd = uint16_t(strtoul(w[4].c_str(), nullptr, 16));
+        at = 5;
+    } else {
+        p.flag = 0xC5;
+        p.type = uint8_t(strtoul(w[3].c_str(), nullptr, 16));
+        at = 4;
+    }
+    for (; at < w.size(); at++) p.data.push_back(uint8_t(strtoul(w[at].c_str(), nullptr, 16)));
+    bambu::Packet reply;
+    bool got = bambuLink.exchange(unit, bambu::encode(p), &reply);
+    std::string out = got ? "Z94 ok. reply:" : "Z94 ok. no reply; raw:";
+    char b[8];
+    for (size_t k = 0; k < bambuLink.replyLen; k++) {
+        snprintf(b, sizeof b, " %02x", bambuLink.replyRaw[k]);
+        out += b;
+    }
+    return out;
+#else
+    (void)line;
+    return "Z94 ok. no Bambu bus";
+#endif
 }
 
 // Z91: the UART link's last exchanges: ms since the previous one, command,
@@ -443,9 +557,6 @@ void beginPort(decltype(ifsPort)& port, int tx, int rx) {
 #if defined(ARDUINO_ARCH_SAMD) && HOST_HAS_UART
 void SERCOM2_Handler() { hostPort.IrqHandler(); }
 #endif
-#if HAS_BAMBU_BUS
-void SERCOM0_Handler() { bambuPort.IrqHandler(); }
-#endif
 
 void setup() {
 #if defined(ARDUINO_ARCH_RP2040)
@@ -457,14 +568,8 @@ void setup() {
     Serial.begin(IFS_BAUD);
 #endif
     beginPort(ifsPort, IFS_TX, IFS_RX);
-    setupUnits();               // fills the EN tables first
+    setupUnits();
     ifsBus.begin();
-#if HAS_BAMBU_BUS
-    if (countType(UNIT_BMCU_BAMBU)) {
-        bambuPort.begin(BAMBU_BAUD, SERIAL_8E1);
-        bambuLink.begin();
-    }
-#endif
 #if HOST_HAS_UART
     uartHost.begin();
     beginPort(hostPort, HOST_TX, HOST_RX);

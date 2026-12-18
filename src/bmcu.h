@@ -19,9 +19,19 @@ constexpr uint8_t FLAG_SHORT = 0xC5, FLAG_LONG = 0x05;
 constexpr uint16_t CMD_VERSION = 0x0103;
 // Short packet types the hub sends.
 constexpr uint8_t T_MOTION = bambu::T_MOTION, T_HEARTBEAT = bambu::T_HEARTBEAT;
-// AMS lite motion flags (status byte, motion byte).
-constexpr uint8_t ST_MOVE = 0x03, MO_FEED = 0xBF, MO_PULL = 0x3F;
+// AMS role motion requests (status byte, motion byte, channel). The hub
+// makes every BMCU an AMS (0x0700): BMCU370C firmware ignores motion in the
+// AMS lite role, and stock firmware takes both.
+//   feed:  03 00 c   the motor runs forward until stopped
+//   use:   07 7F c   channel c in use (no motion from idle)
+//   pull:  03 00 FF  pull the channel in use back (the firmware's own
+//                    distance, 200 mm on stock firmware)
+//   stop:  01 00 FF  every channel idle
+constexpr uint8_t ST_MOVE = 0x03, MO_FEED = 0x00;
+constexpr uint8_t ST_USE = 0x07, MO_USE = 0x7F;
 constexpr uint8_t ST_STOP = 0x01, NO_CHANNEL = 0xFF;
+// Reply use flag: 0 idle, 2 feeding or pulling back, 4 in use.
+constexpr uint8_t USE_IDLE = 0x00, USE_MOVING = 0x02;
 // The AMS number of a stock BMCU (always "A").
 constexpr uint8_t AMS_NUM = 0;
 
@@ -34,13 +44,14 @@ std::vector<uint8_t> motion(uint8_t status, uint8_t flags, uint8_t channel);
 struct MotionReply {
     uint8_t present = 0;        // bit c: channel c (0-3) has filament
     uint8_t channel = 0xFF;     // the channel the reply is about
+    uint8_t use = 0;            // use flag (USE_IDLE, USE_MOVING, 4)
     float meters = 0;           // its distance counter (sign as sent)
 };
 bool parseMotion(const bambu::Packet& p, MotionReply& out);
 
 struct Version {
     uint8_t number[4] = {};     // as sent (BMCU: 04 03 02 01 = 01.02.03.04)
-    std::string name;           // "AMS_F102" (AMS lite), "AMS08" (AMS)
+    std::string name;           // "AMS08" (AMS role), "AMS_F102" (AMS lite)
 };
 bool parseVersion(const bambu::Packet& p, Version& out);
 
@@ -76,6 +87,7 @@ public:
     const bmcu::Version& version() const { return version_; }
     uint8_t present() const { return present_; }
     float meters() const { return lastM_; }    // last distance counter read
+    uint8_t use() const { return use_; }       // last reply's use flag
     int state() const { return state_; }
 
 private:
@@ -85,6 +97,7 @@ private:
     bool send(uint8_t status, uint8_t flags, uint8_t channel);
     void startMove(Move m, int ch, float mm);
     void stop(int state);
+    bool stopConfirmed();
     std::string statusLine() const;
 
     BambuLink& link_;
@@ -94,11 +107,12 @@ private:
     uint32_t lastBeat_ = 0, lastMovePoll_ = 0, lastRoleTry_ = 0;
     bool beatYet_ = false;
     bmcu::Version version_;
-    uint8_t present_ = 0;
+    uint8_t present_ = 0, use_ = 0;
     int selected_ = 0;          // 1-4, 0 = none (F24)
     int state_ = 5;             // FFS_state as an IFS reports it
     uint8_t stall_ = 0;
     Move move_ = IDLE;
+    bool pullStopSent_ = false;
     int moveCh_ = 0;            // 1-4
     float target_ = 0, startM_ = 0, lastM_ = 0, movedAtProgress_ = 0;
     uint32_t lastProgress_ = 0;

@@ -13,7 +13,7 @@ std::vector<uint8_t> versionRequest(uint16_t seq) {
     p.isLong = true;
     p.flag = FLAG_LONG;
     p.seq = seq;
-    p.target = bambu::ADDR_AMS_LITE;   // makes the BMCU an AMS lite
+    p.target = bambu::ADDR_AMS;        // makes the BMCU an AMS
     p.source = bambu::ADDR_MC;
     p.cmd = CMD_VERSION;
     p.data = {AMS_NUM};
@@ -42,6 +42,7 @@ bool parseMotion(const bambu::Packet& p, MotionReply& out) {
     if (p.isLong || p.type != T_MOTION || p.data.size() < 21) return false;
     out.present = p.data[4] & 0x0F;
     out.channel = p.data[7];
+    out.use = p.data[14];                   // packet byte 19
     memcpy(&out.meters, &p.data[16], 4);    // float32, little-endian
     return true;
 }
@@ -87,10 +88,16 @@ bool BmcuUnit::ensureRole() {
     uint32_t now = link_.nowMs();
     if (lastRoleTry_ && now - lastRoleTry_ < ROLE_RETRY_MS) return false;
     lastRoleTry_ = now;
+    // The long packet's target sets the role whether or not the BMCU
+    // answers it (a BMCU370C stays silent): keep the version if a reply
+    // comes, then a status reply confirms the role.
     bambu::Packet reply;
-    if (!link_.exchange(index_, bmcu::versionRequest(seq_++), &reply)
-            || !bmcu::parseVersion(reply, version_))
-        return false;
+    if (link_.exchange(index_, bmcu::versionRequest(seq_++), &reply))
+        bmcu::parseVersion(reply, version_);
+    link_.exchange(index_, bmcu::heartbeat(), nullptr);
+    lastBeat_ = now;
+    beatYet_ = true;
+    if (!query(selected_ ? uint8_t(selected_ - 1) : 0)) return false;
     roleSet_ = true;
     return true;
 }
@@ -106,6 +113,7 @@ bool BmcuUnit::send(uint8_t status, uint8_t flags, uint8_t channel) {
     }
     online_ = true;
     present_ = m.present;
+    use_ = m.use;
     if (m.channel < 4) lastM_ = m.meters;
     return true;
 }
@@ -122,7 +130,12 @@ void BmcuUnit::poll() {
         link_.exchange(index_, bmcu::heartbeat(), nullptr);
         lastBeat_ = now;
         beatYet_ = true;
-        if (move_ == IDLE) query(selected_ ? uint8_t(selected_ - 1) : 0);
+        if (move_ == IDLE) {
+            query(selected_ ? uint8_t(selected_ - 1) : 0);
+            // Never let a motor run that the hub did not start (a BMCU that
+            // lost its role and came back, a stop that did not take).
+            if (online_ && use_ == bmcu::USE_MOVING) stop(state_);
+        }
     }
     if (move_ == IDLE || now - lastMovePoll_ < MOVE_POLL_MS) return;
     lastMovePoll_ = now;
@@ -134,6 +147,26 @@ void BmcuUnit::poll() {
     if (moved - movedAtProgress_ > 0.5f) {     // still moving
         movedAtProgress_ = moved;
         lastProgress_ = now;
+    }
+    if (move_ == PULL) {
+        // The firmware pulls back its own length; a stop may not cut it
+        // short. Ask once at the target, then wait for it to go idle.
+        if (use_ == bmcu::USE_IDLE) {
+            total_[moveCh_ - 1] += moved;
+            move_ = IDLE;
+            state_ = STATE_READY;
+            return;
+        }
+        if (!pullStopSent_ && moved + STOP_EARLY_MM >= target_) {
+            send(bmcu::ST_STOP, 0x00, bmcu::NO_CHANNEL);
+            pullStopSent_ = true;
+        }
+        if (now - lastProgress_ > STALL_MS) {
+            total_[moveCh_ - 1] += moved;
+            stall_ |= 1 << (moveCh_ - 1);
+            stop(STATE_FAULT);
+        }
+        return;
     }
     if (moved + STOP_EARLY_MM >= target_) {
         total_[moveCh_ - 1] += moved;
@@ -151,14 +184,30 @@ void BmcuUnit::startMove(Move m, int ch, float mm) {
     target_ = mm;
     startM_ = lastM_;
     movedAtProgress_ = 0;
+    pullStopSent_ = false;
     lastProgress_ = lastMovePoll_ = link_.nowMs();
     state_ = (m == FEED ? LOADING : UNLOADING) + STRIDE * (ch - 1);
 }
 
+// A stop counts only when the BMCU's reply says every channel is idle. If
+// not, the role may have been lost (the BMCU then ignores motion requests,
+// stop included): ask for it again and stop once more.
+bool BmcuUnit::stopConfirmed() {
+    for (int attempt = 0; attempt < 3; attempt++) {
+        if (attempt) {
+            bambu::Packet reply;
+            link_.exchange(index_, bmcu::versionRequest(seq_++), &reply);
+        }
+        if (send(bmcu::ST_STOP, 0x00, bmcu::NO_CHANNEL) && use_ == bmcu::USE_IDLE)
+            return true;
+    }
+    return false;
+}
+
 void BmcuUnit::stop(int state) {
-    send(bmcu::ST_STOP, 0x00, bmcu::NO_CHANNEL);
+    bool ok = stopConfirmed();
     move_ = IDLE;
-    state_ = state;
+    state_ = ok ? state : STATE_FAULT;
 }
 
 std::string BmcuUnit::statusLine() const {
@@ -238,8 +287,13 @@ bool BmcuUnit::command(const std::string& line, std::string& reply) {
         selected_ = ch;
         float mm = fabsf(float(param(line, 'L', 100)));
         bool feed = f == 10;
-        if (!send(bmcu::ST_MOVE, feed ? bmcu::MO_FEED : bmcu::MO_PULL, uint8_t(ch - 1)))
+        if (feed) {
+            if (!send(bmcu::ST_MOVE, bmcu::MO_FEED, uint8_t(ch - 1)))
+                return false;
+        } else if (!send(bmcu::ST_USE, bmcu::MO_USE, uint8_t(ch - 1))
+                   || !send(bmcu::ST_MOVE, bmcu::MO_FEED, bmcu::NO_CHANNEL)) {
             return false;
+        }
         startMove(feed ? FEED : PULL, ch, mm);
         reply = feed ? fmt("F10 ok. FFS channel %d feeding.", ch)
                      : fmt("F11 ok. FFS channel %d exiting.", ch);
