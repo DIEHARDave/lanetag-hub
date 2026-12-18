@@ -537,6 +537,13 @@ void testStopAfterHubReset() {
         run(f, u, 2000);
         check(f.meters[0] * 1000.f > 15.f, "fed after the reset");
     }
+    // the BMCU skips the reply to a feed request: asked again, it feeds
+    FakeBmcu f;
+    BmcuUnit u(f, 0);
+    run(f, u, 300);
+    f.dropReplies = 2;
+    std::string r = ask(u, "F10 C1 L20");
+    check(r.find("feeding") != std::string::npos, "feed after missed replies", r);
 }
 
 int main() {

@@ -385,12 +385,13 @@ bool BmcuUnit::command(const std::string& line, std::string& reply) {
         bool feed = f == 10;
         assist_ = A_OFF;            // a feed or a pull takes the channel over
         heldCh_ = 0;
-        if (feed) {
-            if (!send(bmcu::ST_MOVE, bmcu::MO_FEED, uint8_t(ch - 1)))
-                return false;
-        } else if (!send(bmcu::ST_USE, bmcu::MO_USE, uint8_t(ch - 1))) {
-            return false;
-        }
+        // A busy BMCU skips a reply now and then: ask again (the same
+        // request twice changes nothing) before calling it gone.
+        bool sent = false;
+        for (int attempt = 0; attempt < 3 && !sent; attempt++)
+            sent = feed ? send(bmcu::ST_MOVE, bmcu::MO_FEED, uint8_t(ch - 1))
+                        : send(bmcu::ST_USE, bmcu::MO_USE, uint8_t(ch - 1));
+        if (!sent) return false;
         startMove(feed ? FEED : PULL, ch, mm);
         pullStage_ = feed ? P_RUN : P_USE;
         stageAt_ = link_.nowMs();
