@@ -139,3 +139,12 @@
 #ifndef REPLY_GAP_US
 #define REPLY_GAP_US 3000       // a reply ends after this much silence
 #endif
+#ifndef REPLY_MAX_MS
+#define REPLY_MAX_MS 250        // an IFS reply that never ends is cut here
+#endif
+#ifndef DRAIN_US
+#define DRAIN_US 2000           // most time spent emptying RX before a send
+#endif
+#ifndef WATCHDOG_MS
+#define WATCHDOG_MS 2000        // restart the hub if its loop stops this long
+#endif

@@ -5,6 +5,7 @@
 #include <Arduino.h>
 #if defined(ARDUINO_ARCH_ESP32)
 #include <driver/gpio.h>
+#include <esp_task_wdt.h>
 #endif
 
 #include "board.h"
@@ -49,6 +50,14 @@ Sercom* sercomOf(Stream& port) {
 #endif
 
 // Call before writing a message that sendDone() waits for.
+// Empty a unit port's receive buffer before a send, for at most DRAIN_US:
+// a bus that never goes quiet (noise, a unit babbling as it powers up)
+// must not hold the loop here.
+void drain(Stream& port) {
+    uint32_t t0 = micros();
+    while (port.available() && micros() - t0 < DRAIN_US) port.read();
+}
+
 void sendStart(Stream& port) {
 #if defined(ARDUINO_ARCH_SAMD)
     if (Sercom* s = sercomOf(port)) s->USART.INTFLAG.reg = SERCOM_USART_INTFLAG_TXC;
@@ -115,7 +124,7 @@ public:
     bool transact(int unit, const std::string& cmd,
                   std::string& reply) override {
         busFraming(FR_IFS);
-        while (port_.available()) port_.read();
+        drain(port_);
         direction(unit, EN_TX_LEVEL, EN_RX_LEVEL);
         sendStart(port_);
         port_.write(reinterpret_cast<const uint8_t*>(cmd.data()), cmd.size());
@@ -126,6 +135,9 @@ public:
         uint32_t start = millis(), last = 0;
         bool got = false;
         while (true) {
+            // Every pass checks the clock, even while bytes keep coming:
+            // a reply that never ends (noise) is cut at REPLY_MAX_MS.
+            if (millis() - start >= UNIT_REPLY_MS + REPLY_MAX_MS) break;
             if (port_.available()) {
                 // Line noise (a 0xFF when the bus turns around) is dropped
                 // and does not start the reply: ifs.py matches replies by
@@ -133,6 +145,7 @@ public:
                 // also end the wait for a reply that has not begun.
                 uint8_t b = port_.read();
                 if (!mux::isReplyByte(b)) continue;
+                if (reply.size() >= 512) continue;
                 reply += char(b);
                 last = micros();
                 got = true;
@@ -197,7 +210,7 @@ public:
     bool exchange(int index, const std::vector<uint8_t>& packet,
                   bambu::Packet* reply) override {
         busFraming(FR_BAMBU);
-        while (ifsPort.available()) ifsPort.read();
+        drain(ifsPort);
         direction(index, EN_TX_LEVEL, EN_RX_LEVEL);
         sendStart(ifsPort);
         sent++;
@@ -247,7 +260,7 @@ public:
     bool exchange(int index, const std::vector<uint8_t>& frame, cfs::Frame* reply,
                   uint32_t timeoutMs) override {
         busFraming(FR_CFS);
-        while (ifsPort.available()) ifsPort.read();
+        drain(ifsPort);
         direction(index, EN_TX_LEVEL, EN_RX_LEVEL);
         sendStart(ifsPort);
         sent++;
@@ -679,6 +692,44 @@ void beginPort(decltype(ifsPort)& port, int tx, int rx) {
 #endif
 }
 
+// Hardware watchdog: if loop() stops for WATCHDOG_MS (a hang, or the chip
+// left in a bad state by a supply dip when a unit is plugged in), the hub
+// restarts; the host reconnects and nothing moves until it asks.
+void watchdogBegin() {
+#if defined(ARDUINO_ARCH_SAMD)
+    // GCLK2 from the 32 kHz ULP oscillator / 32 = 1024 Hz (the core leaves
+    // GCLK2 free); WDT period in 1024 Hz cycles.
+    GCLK->GENDIV.reg = GCLK_GENDIV_ID(2) | GCLK_GENDIV_DIV(4);
+    GCLK->GENCTRL.reg = GCLK_GENCTRL_ID(2) | GCLK_GENCTRL_GENEN |
+                        GCLK_GENCTRL_SRC_OSCULP32K | GCLK_GENCTRL_DIVSEL;
+    while (GCLK->STATUS.bit.SYNCBUSY) {}
+    GCLK->CLKCTRL.reg = GCLK_CLKCTRL_ID_WDT | GCLK_CLKCTRL_CLKEN |
+                        GCLK_CLKCTRL_GEN_GCLK2;
+    WDT->CTRL.reg = 0;
+    while (WDT->STATUS.bit.SYNCBUSY) {}
+    uint8_t per = 0;                // 8 << per cycles: 0 = 8 ... 11 = 16384
+    while (per < 11 && (8ul << per) * 1000ul / 1024ul < WATCHDOG_MS) per++;
+    WDT->CONFIG.reg = WDT_CONFIG_PER(per);
+    WDT->CTRL.reg = WDT_CTRL_ENABLE;
+    while (WDT->STATUS.bit.SYNCBUSY) {}
+#elif defined(ARDUINO_ARCH_RP2040)
+    rp2040.wdt_begin(WATCHDOG_MS);
+#elif defined(ARDUINO_ARCH_ESP32)
+    esp_task_wdt_init((WATCHDOG_MS + 999) / 1000, true);
+    esp_task_wdt_add(NULL);
+#endif
+}
+
+void watchdogFeed() {
+#if defined(ARDUINO_ARCH_SAMD)
+    if (!WDT->STATUS.bit.SYNCBUSY) WDT->CLEAR.reg = WDT_CLEAR_CLEAR_KEY;
+#elif defined(ARDUINO_ARCH_RP2040)
+    rp2040.wdt_reset();
+#elif defined(ARDUINO_ARCH_ESP32)
+    esp_task_wdt_reset();
+#endif
+}
+
 }  // namespace
 
 #if defined(ARDUINO_ARCH_SAMD) && HOST_HAS_UART
@@ -701,9 +752,11 @@ void setup() {
     uartHost.begin();
     beginPort(hostPort, HOST_TX, HOST_RX);
 #endif
+    watchdogBegin();
 }
 
 void loop() {
+    watchdogFeed();
     bool idle = true;
 #if HOST_HAS_USB
     usbHost.poll();
