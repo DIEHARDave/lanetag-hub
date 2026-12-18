@@ -315,6 +315,28 @@ std::vector<std::string> Native::handle(const std::string& line, uint32_t now) {
         out.push_back(rep.find("chan") != std::string::npos && rep.find("no chan") == std::string::npos
                           ? reply(r.seq, "ok")
                           : err(r.seq, rep.empty() ? "unit_offline" : "fault", rep));
+    } else if (r.verb == "RELEASE") {
+        // Unclamp a lane so the extruder can pull it. A 3.0.7 IFS answers
+        // F39 but stays clamped; F18 (all of the unit's lanes) unclamps.
+        // A BMCU has no clamp: both are a stop there.
+        long n = 0;
+        if (!toLong(r.get("lane"), n) || n < 1 || n > mux_.channelCount()) {
+            out.push_back(err(r.seq, "no_lane"));
+            return out;
+        }
+        int u = int(n - 1) / UNIT_CHANNELS;
+        if (moves_[n - 1].active) {
+            out.push_back(err(r.seq, "busy", "the lane is moving"));
+            return out;
+        }
+        std::string rep = mux_.handle(fmt("F39 C%ld", n)), rep18;
+        if (rep.find("release") == std::string::npos) {
+            out.push_back(err(r.seq, rep.empty() || rep.find("not exist") != std::string::npos
+                                         ? "unit_offline" : "busy", rep));
+            return out;
+        }
+        bus_.transact(u, "F18", rep18);
+        out.push_back(reply(r.seq, "ok"));
     } else if (r.verb == "RESET") {
         mux_.handle("F15");
         out.push_back(reply(r.seq, "ok"));
@@ -323,7 +345,7 @@ std::vector<std::string> Native::handle(const std::string& line, uint32_t now) {
         open_ = false;
         out.push_back(reply(r.seq, "ok"));
     } else if (r.verb == "LED" || r.verb == "ASSIST" || r.verb == "CLAMP"
-               || r.verb == "RELEASE" || r.verb == "DEV" || r.verb == "SET"
+               || r.verb == "DEV" || r.verb == "SET"
                || r.verb == "READ" || r.verb == "RULE" || r.verb == "ESTOP"
                || r.verb == "LANE" || r.verb == "SAVE") {
         out.push_back(err(r.seq, "cap", r.verb + " is not built yet"));

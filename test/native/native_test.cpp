@@ -64,6 +64,10 @@ struct Unit {
             snprintf(b, sizeof b, "F24 ok. chan %ld.", c);
             return b;
         case 112: state = 5; return "F112 ok. yes.";
+        case 39:
+            snprintf(b, sizeof b, "F39 ok. FFS channel %ld release.", c);
+            return b;
+        case 18: return "F18 ok";
         case 15: state = 5; return "F15 ok.";
         }
         return "";
@@ -130,6 +134,14 @@ void testSession() {
     check(has(g.ask("!4 PING"), "!4 ok t="), "PING");
     check(has(g.ask("!5 FLY"), "!5 err code=unknown_verb"), "unknown verb");
     check(has(g.ask("!6 LED lane=1 color=ff0000"), "!6 err code=cap"), "not built yet = cap");
+    g.idle(600);
+    g.ask("!20 HELLO wd=5000");
+    size_t mark = g.bus.units[1].log.size();
+    std::string rel = g.ask("!21 RELEASE lane=6");
+    check(has(rel, "!21 ok") && g.bus.units[1].log.size() >= mark + 2
+              && g.bus.units[1].log[mark] == "F39 C2" && g.bus.units[1].log[mark + 1] == "F18",
+          "RELEASE = F39 on the lane, F18 to its unit", rel);
+    check(has(g.ask("!22 RELEASE lane=0"), "err code=no_lane"), "RELEASE needs a lane");
     char line[64];
     snprintf(line, sizeof line, "!7 PING*%02X", native::crc8("!7 PING"));
     std::string c = g.ask(line);
