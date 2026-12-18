@@ -10,6 +10,7 @@
 #include "board.h"
 #include "bmcu.h"
 #include "mux.h"
+#include "native.h"
 #include "units.h"
 #include "version.h"
 
@@ -261,6 +262,27 @@ void setupUnits() {
     }
 }
 
+// The native protocol (docs/native-protocol.md) on whichever host link
+// sent HELLO; its events go back on that link.
+Native nativeProto(mux_, bus, LANETAG_BOARD_NAME, LANETAG_HUB_VERSION, [](int u) {
+    Native::UnitInfo i;
+    i.type = unitTypes[u];
+#if HAS_BAMBU_BUS
+    if (unitTypes[u] == UNIT_BMCU_BAMBU && bmcuUnits[u]) {
+        const bmcu::Version& v = static_cast<BmcuUnit*>(bmcuUnits[u])->version();
+        if (!v.name.empty()) {
+            char b[40];
+            snprintf(b, sizeof b, "%s %u.%u.%u.%u", v.name.c_str(), v.number[3],
+                     v.number[2], v.number[1], v.number[0]);
+            i.fw = b;
+        }
+    }
+#endif
+    return i;
+});
+class HostLink;
+HostLink* nativeOwner = nullptr;    // the link of the native session
+
 // One link to the printer. A command ends at '\n' or, like the IFS's own
 // idle-line receive, after a pause in the byte stream. Each link has its own
 // line buffer, and a reply goes only to the link the command came from.
@@ -328,7 +350,7 @@ public:
             last[lastLen++] = uint8_t(c);
             if (c == '\n')
                 run();
-            else if (line_.size() < 200)
+            else if (line_.size() < native::MAX_LINE + 8)
                 line_ += c;
         }
         if (!line_.empty() && micros() - lastByte_ >= REPLY_GAP_US) run();
@@ -340,7 +362,15 @@ private:
         uint32_t t0 = millis();
         // Z90 and Z91 are the board's link diagnostics (Z3-Z6 are left free for
         // IFS Jacker style peripherals); Mux handles the rest.
-        std::string text = isCmd(line_, "Z90")   ? linkStats()
+        std::string text;
+        if (Native::isNative(line_)) {
+            nativeOwner = this;
+            for (const std::string& l : nativeProto.handle(line_, millis())) {
+                if (!text.empty()) text += "\r\n";
+                text += l;
+            }
+        } else
+        text = isCmd(line_, "Z90")   ? linkStats()
                            : isCmd(line_, "Z91") ? traceDump()
                            : isCmd(line_, "Z92") ? bmcuStatus()
                            : isCmd(line_, "Z93") ? bmcuReply()
@@ -359,14 +389,22 @@ private:
             return;
         }
         replies++;
+        send(text);
+        tr.busyMs = millis() - t0;
+    }
+
+public:
+    // One or more lines out ("\r\n" added at the end).
+    void send(const std::string& text) {
         if (en_ >= 0) digitalWrite(en_, EN_TX_LEVEL);
         sendStart(port_);
         port_.write(reinterpret_cast<const uint8_t*>(text.data()), text.size());
         port_.write("\r\n", 2);
         sendDone(port_);
         if (en_ >= 0) digitalWrite(en_, EN_RX_LEVEL);
-        tr.busyMs = millis() - t0;
     }
+
+private:
 
     Stream& port_;
     int en_;                    // transceiver enable pin, -1 = none
@@ -592,4 +630,12 @@ void loop() {
         bus.poll();
         mux_.refresh(millis());
     }
+    // Native session: watchdog, move ends, lane changes. Events go out on
+    // the session's link (a host on RS-485 asks for them with EVENTS).
+    std::string events;
+    for (const std::string& e : nativeProto.tick(millis())) {
+        if (!events.empty()) events += "\r\n";
+        events += e;
+    }
+    if (!events.empty() && nativeOwner) nativeOwner->send(events);
 }

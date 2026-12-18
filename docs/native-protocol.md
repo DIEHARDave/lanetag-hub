@@ -1,9 +1,15 @@
 # Native hub protocol and the Klipper unit (design)
 
-> **Status: design, nothing built.** The hub today speaks only the IFS
-> command set (docs/protocol.md) plus its `Z` diagnostics. This document is
-> the plan for a second, native language and for the Klipper side that uses
-> it. Comments welcome before any code.
+> **Status: stage 1 built** (`src/native.*`, `test/native/native_test.cpp`,
+> on the hub 2026-12-17): framing with seq and CRC, `HELLO` (watchdog,
+> push/poll events), `INFO`, `STATUS`, `SUB`, `EVENTS`, `PING`, `BYE`,
+> `MOVE` (lane, d; `v` accepted, speed fixed), `STOP`, `SELECT`, `RESET`;
+> events `@MOVE`, `@LANE`, `@FAULT`, `@LOST`. Moves go to IFS and BMCU units
+> as `F10`/`F11`; a move ends when the unit's status leaves feed/pull, on a
+> unit fault, a stop or its timeout. Not built yet (answer `err code=cap`):
+> `until=`, `LED`, `ASSIST`, `CLAMP`/`RELEASE`, devices (`DEV`, `SET`,
+> `READ`, `RULE`, `ESTOP`, `LANE`, `SAVE`), live `pos`. The Klipper side is
+> not written.
 
 ## Why a second language
 

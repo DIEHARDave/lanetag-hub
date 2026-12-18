@@ -54,6 +54,17 @@ public:
     // answer to its next command. Without readings (no refresh() calls, or
     // all older than STALE_MS) F13 polls the units directly.
     bool refresh(uint32_t nowMs);
+
+    // Unit u's latest background F13 (refresh()): FFS_state (unit-local
+    // codes), filament bits, and when it was read. False if the unit has
+    // no good reading.
+    bool unitReading(int u, int& state, int& silk, uint32_t& atMs) const {
+        if (u < 0 || u >= units_ || !readings_[u].ok) return false;
+        state = readings_[u].st.state;
+        silk = readings_[u].st.silk;
+        atMs = readings_[u].okAt;
+        return true;
+    }
     static constexpr uint32_t REFRESH_MS = 250, ABSENT_MS = 3000,
                               STALE_MS = 2000;
 
