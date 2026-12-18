@@ -3,6 +3,44 @@
 > **Untested on hardware.** Check every pin with a multimeter before
 > plugging in an IFS: the IFS cable carries 24 V next to the data pair.
 
+## Never hot-plug a unit
+
+**Power everything off before you plug or unplug a unit's bus cable:**
+the hub's USB and every unit's 24 V. This goes for an IFS and a BMCU
+alike, at either end of the cable.
+
+A bus plug carries the unit's power or ground next to the A/B pair, and
+its pins don't make contact all at once. For a moment the data pins can
+see the 24 V side before ground connects. RS-485 transceivers take about
+−7 V to +12 V on A and B; past that they latch up or break. Nothing looks
+or smells burnt afterwards.
+
+What it looked like on the T1 (2026-12-18), after a day of plugging cables
+in and out with power on:
+
+- Plugging a BMCU in froze the hub: still on USB, answering nothing.
+  Unplugging its USB didn't help (it stayed powered through the units'
+  cables); only cutting all power did. A latched-up transceiver does this.
+- The BMCU's line then filled with garbage, and later both units went
+  silent for good, through any cable or wiring order.
+- The hub's transceiver modules stopped passing data. A replaced module
+  brought the IFS back.
+- The BMCU stopped hearing the bus: its transceiver's DE/RE pins sat at
+  1.9 V when they should be low, so its receiver stayed off. Its
+  processor still answered over its own USB port.
+
+If units go quiet after a replug, suspect the transceivers first: swap in a
+fresh module before rewiring anything else.
+
+To make the hub harder to break:
+
+- Use transceivers rated for **±60 V or more** on A/B ("fault-protected"
+  RS-485 parts) in place of plain MAX3485 modules.
+- Or add an RS-485 TVS diode (SM712 type, made for the −7/+12 V range)
+  across A and B to ground at each hub-side module.
+- Tie the grounds (see [bmcu.md](bmcu.md)) before the data pair can
+  connect: a plug whose ground pin is longer helps.
+
 ## Parts
 
 | Part | Count | Notes |

@@ -35,6 +35,10 @@ environment is one IFS and a BMCU as unit 2 (channels 5-8):
 | A / B | the BMCU's bus pair |
 | GND | hub GND, tied to the BMCU's GND (the 24 V supply's minus) |
 
+**Never hot-plug the BMCU.** Power off the hub and the BMCU before you plug
+or unplug its bus cable: a live plug can break the transceivers on both
+ends (see [wiring.md](wiring.md#never-hot-plug-a-unit)).
+
 **Tie the grounds.** With the hub on USB power and the BMCU on its own
 24 V, nothing else ties the two grounds, and RS-485 needs them within a
 few volts of each other. IFS units at 115200 baud can work without it by
