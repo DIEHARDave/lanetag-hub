@@ -29,7 +29,7 @@ void check(bool ok, const char* what, const std::string& got = "") {
 // ---- the simulated BMCU -----------------------------------------------------
 
 struct FakeBmcu : BambuLink {
-    enum Motion { IDLE, FEED, USE, PULL };
+    enum Motion { IDLE, FEED, USE, PREPULL, PULL };
     uint32_t clock = 1000;
     uint16_t role = 0;                  // 0, 0x0700, 0x1200
     uint32_t lastBeat = 0;
@@ -41,7 +41,8 @@ struct FakeBmcu : BambuLink {
     float speed = 30;                   // mm/s while a motor runs
     float pullMm = 200, pulled = 0;     // the firmware's pull-back length
     uint8_t seq = 0;
-    int heartbeats = 0, versionAsks = 0, motionAsks = 0;
+    int heartbeats = 0, versionAsks = 0, motionAsks = 0, pullAsks = 0;
+    int dropReplies = 0;                // skip this many motion replies
     std::vector<std::vector<uint8_t>> sent;
 
     uint32_t nowMs() override { return clock; }
@@ -56,7 +57,7 @@ struct FakeBmcu : BambuLink {
                 continue;
             }
             for (int c = 0; c < 4; c++) {
-                if (motion[c] == IDLE || motion[c] == USE || jammed
+                if (motion[c] == IDLE || motion[c] == USE || motion[c] == PREPULL || jammed
                         || !(present >> c & 1))
                     continue;
                 float d = speed * 0.010f / 1000.f;      // meters per 10 ms
@@ -79,9 +80,15 @@ struct FakeBmcu : BambuLink {
         uint8_t use = 0;
         for (Motion m : motion)
             if (m == FEED || m == PULL) use = 2;
-            else if (m == USE && use == 0) use = 4;
+            else if ((m == USE || m == PREPULL) && use == 0) use = 4;
+        // BMCU370C: the block is about the channel in use, or idle (0xFF,
+        // distance 0) when none is; byte 12 echoes the request.
+        uint8_t blk = 0xFF;
+        for (int c = 0; c < 4; c++)
+            if (motion[c] != IDLE) blk = uint8_t(c);
         p.data[14] = use;
-        if (channel < 4) memcpy(&p.data[16], &meters[channel], 4);
+        p.data[15] = blk;
+        if (blk < 4) memcpy(&p.data[16], &meters[blk], 4);
         return p;
     }
 
@@ -122,6 +129,27 @@ struct FakeBmcu : BambuLink {
             beatSeen = true;
             return true;                // no reply
         }
+        if (p.type == bambu::T_MOTION_SHORT && p.data.size() >= 5) {
+            // ams, status, channel, motion: 03 FF 00 pulls the channel in
+            // use (or ready to pull) back; reply a shorter status
+            if (role != 0x0700 || p.data[0] != 0) return false;
+            if (p.data[1] == 0x03 && p.data[2] == 0xFF && p.data[3] == 0x00
+                    && (motion[current] == USE || motion[current] == PREPULL)) {
+                motion[current] = PULL;
+                pulled = 0;
+                pullAsks++;
+            }
+            if (out) {
+                *out = reply(0xFF);
+                out->type = bambu::T_MOTION_SHORT;
+                out->data.resize(0x2C - 7);
+            }
+            return true;
+        }
+        if (p.type == bambu::T_MOTION && dropReplies > 0) {
+            dropReplies--;
+            return false;               // busy: no reply this time
+        }
         if (p.type != bambu::T_MOTION || p.data.size() < 5) return false;
         if (p.data[0] != 0) return false;   // another AMS number: silent
         if (role != 0x0700) {               // no role: answers, never moves
@@ -139,14 +167,12 @@ struct FakeBmcu : BambuLink {
         } else if (ch < 4 && st == 0x07 && fl == 0x7F) {
             current = ch;
             if (motion[ch] == IDLE) motion[ch] = USE;
-        } else if (ch == 0xFF && st == 0x03 && fl == 0x00) {
-            if (motion[current] == USE) {
-                motion[current] = PULL;
-                pulled = 0;
-            }
-        } else if (ch == 0xFF && !pulling) {
-            for (Motion& m : motion) m = IDLE;     // stop: not a pull-back
-        }
+        } else if (ch < 4 && st == 0x09 && fl == 0x3F) {
+            if (ch == current && motion[ch] == USE) motion[ch] = PREPULL;
+        } else if (ch == 0xFF && st != 0x03 && st != 0x01 && !pulling
+                   && motion[current] != USE && motion[current] != PREPULL) {
+            for (Motion& m : motion) m = IDLE;     // stop: not one in use
+        }   // 03 00 FF in this type: ignored (no pull) on the BMCU370C
         if (out) *out = reply(ch);
         return true;
     }
@@ -239,6 +265,12 @@ void testUnload() {
     // short: the hub waits for it, without a fault.
     check(fabsf(pulled - 200) < 5, "pulled the firmware's 200 mm", std::to_string(pulled));
     check(ffsState(ask(u, "F13")) == 5, "ready after the pull-back, no fault");
+    check(f.pullAsks == 1, "pulled with one type 0x03 request, after use and pre-pull");
+    std::string f21 = ask(u, "F21");
+    int s1 = -1;
+    size_t at = f21.find("silk: ");
+    if (at != std::string::npos) sscanf(f21.c_str() + at, "silk: %d", &s1);
+    check(abs(s1 - 200) <= 5, "F21 counts the pull-back, not the idle reply's 0", f21);
 }
 
 void testStopAndStall() {
@@ -278,8 +310,8 @@ void testOffline() {
     BmcuUnit u(f, 0);
     ask(u, "F13");
     f.powered = false;
-    check(ask(u, "F13") == "<silent>" || (run(f, u, 400), ask(u, "F13") == "<silent>"),
-          "a BMCU that stops answering counts as missing");
+    run(f, u, 1200);                    // three status polls missed
+    check(ask(u, "F13") == "<silent>", "a BMCU that stops answering counts as missing");
     f.powered = true;
     f.role = 0;                          // it was power-cycled: no role
     f.beatSeen = false;
@@ -353,6 +385,24 @@ void testSafetyStops() {
     check(f.motion[2] == FakeBmcu::IDLE, "a feed the hub did not start is stopped");
 }
 
+void testMissedReplies() {
+    // A reply or two missed mid-move is not a fault; a run of them is.
+    FakeBmcu f;
+    BmcuUnit u(f, 0);
+    ask(u, "F13");
+    ask(u, "F10 C1 L300");
+    run(f, u, 500);
+    f.dropReplies = 2;
+    run(f, u, 300);
+    check(ffsState(ask(u, "F13")) == 10, "two missed replies: still loading");
+    f.dropReplies = 1000;               // silent past MOVE_SILENT_MS
+    run(f, u, 2000);
+    check(u.state() == 0x7f, "a long silence ends the move in a fault", std::to_string(u.state()));
+    f.dropReplies = 0;                  // it hears the hub again (role
+    run(f, u, 1500);                    // asked again within ROLE_RETRY_MS):
+    check(f.motion[0] == FakeBmcu::IDLE, "the motor it kept running is stopped");
+}
+
 int main() {
     testPackets();
     testRoleAndHeartbeat();
@@ -362,6 +412,7 @@ int main() {
     testRefusalsAndSelect();
     testOffline();
     testSafetyStops();
+    testMissedReplies();
     testMixed();
     printf("bmcu: %d checks, %d failed\n", checks, failures);
     return failures ? 1 : 0;

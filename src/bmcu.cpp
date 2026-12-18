@@ -27,6 +27,14 @@ std::vector<uint8_t> heartbeat() {
     return bambu::encode(p);
 }
 
+std::vector<uint8_t> pullRequest() {
+    bambu::Packet p;
+    p.flag = FLAG_SHORT;
+    p.type = bambu::T_MOTION_SHORT;
+    p.data = {AMS_NUM, ST_MOVE, NO_CHANNEL, MO_FEED, 0};
+    return bambu::encode(p);
+}
+
 std::vector<uint8_t> motion(uint8_t status, uint8_t flags, uint8_t channel) {
     bambu::Packet p;
     p.flag = FLAG_SHORT;
@@ -41,8 +49,10 @@ bool parseMotion(const bambu::Packet& p, MotionReply& out) {
     // channel's block at 17 (AMS number, 0, use flag, channel, meters)
     if (p.isLong || p.type != T_MOTION || p.data.size() < 21) return false;
     out.present = p.data[4] & 0x0F;
-    out.channel = p.data[7];
+    // The distance block (packet bytes 17-26): AMS number, 0, use flag,
+    // the channel the distance belongs to (0xFF when idle), meters.
     out.use = p.data[14];                   // packet byte 19
+    out.channel = p.data[15];               // packet byte 20
     memcpy(&out.meters, &p.data[16], 4);    // float32, little-endian
     return true;
 }
@@ -107,10 +117,21 @@ bool BmcuUnit::send(uint8_t status, uint8_t flags, uint8_t channel) {
     bmcu::MotionReply m;
     if (!link_.exchange(index_, bmcu::motion(status, flags, channel), &reply)
             || !bmcu::parseMotion(reply, m)) {
-        online_ = false;
-        roleSet_ = false;           // a power cycle forgets the role
+        // A busy BMCU skips replies now and then (seen around a pull-back's
+        // end): only silence for a while means it is gone (and,
+        // power-cycled, has forgotten its role).
+        if (++misses_ >= MAX_MISSES && silentMs() > OFFLINE_MS) {
+            online_ = false;
+            roleSet_ = false;
+            if (move_ != IDLE) {    // gone mid-move: the move failed (once
+                move_ = IDLE;       // back, poll() stops a motor still on)
+                state_ = STATE_FAULT;
+            }
+        }
         return false;
     }
+    misses_ = 0;
+    lastReplyAt_ = link_.nowMs();
     online_ = true;
     present_ = m.present;
     use_ = m.use;
@@ -140,7 +161,7 @@ void BmcuUnit::poll() {
     if (move_ == IDLE || now - lastMovePoll_ < MOVE_POLL_MS) return;
     lastMovePoll_ = now;
     if (!query(uint8_t(moveCh_ - 1))) {
-        stop(STATE_FAULT);
+        if (silentMs() > MOVE_SILENT_MS) stop(STATE_FAULT);
         return;
     }
     float moved = fabsf(lastM_ - startM_) * 1000.f;
@@ -148,9 +169,28 @@ void BmcuUnit::poll() {
         movedAtProgress_ = moved;
         lastProgress_ = now;
     }
+    if (move_ == PULL && pullStage_ != P_RUN) {
+        if (now - stageAt_ < STAGE_MS) return;
+        bool ok;
+        if (pullStage_ == P_USE) {
+            ok = send(bmcu::ST_PREPULL, bmcu::MO_PREPULL, uint8_t(moveCh_ - 1));
+            pullStage_ = P_PRE;
+        } else {
+            bambu::Packet reply;
+            ok = link_.exchange(index_, bmcu::pullRequest(), &reply);
+            pullStage_ = P_RUN;
+            startM_ = lastM_;
+            movedAtProgress_ = 0;
+            lastProgress_ = now;
+        }
+        stageAt_ = now;
+        if (!ok) stop(STATE_FAULT);
+        return;
+    }
     if (move_ == PULL) {
         // The firmware pulls back its own length; a stop may not cut it
         // short. Ask once at the target, then wait for it to go idle.
+        if (now - stageAt_ < STAGE_MS) return;      // let the pull start
         if (use_ == bmcu::USE_IDLE) {
             total_[moveCh_ - 1] += moved;
             move_ = IDLE;
@@ -290,11 +330,12 @@ bool BmcuUnit::command(const std::string& line, std::string& reply) {
         if (feed) {
             if (!send(bmcu::ST_MOVE, bmcu::MO_FEED, uint8_t(ch - 1)))
                 return false;
-        } else if (!send(bmcu::ST_USE, bmcu::MO_USE, uint8_t(ch - 1))
-                   || !send(bmcu::ST_MOVE, bmcu::MO_FEED, bmcu::NO_CHANNEL)) {
+        } else if (!send(bmcu::ST_USE, bmcu::MO_USE, uint8_t(ch - 1))) {
             return false;
         }
         startMove(feed ? FEED : PULL, ch, mm);
+        pullStage_ = feed ? P_RUN : P_USE;
+        stageAt_ = link_.nowMs();
         reply = feed ? fmt("F10 ok. FFS channel %d feeding.", ch)
                      : fmt("F11 ok. FFS channel %d exiting.", ch);
         break;

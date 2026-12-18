@@ -20,16 +20,19 @@ constexpr uint16_t CMD_VERSION = 0x0103;
 // Short packet types the hub sends.
 constexpr uint8_t T_MOTION = bambu::T_MOTION, T_HEARTBEAT = bambu::T_HEARTBEAT;
 // AMS role motion requests (status byte, motion byte, channel). The hub
-// makes every BMCU an AMS (0x0700): BMCU370C firmware ignores motion in the
-// AMS lite role, and stock firmware takes both.
-//   feed:  03 00 c   the motor runs forward until stopped
-//   use:   07 7F c   channel c in use (no motion from idle)
-//   pull:  03 00 FF  pull the channel in use back (the firmware's own
-//                    distance, 200 mm on stock firmware)
-//   stop:  01 00 FF  every channel idle
+// makes every BMCU an AMS (0x0700): BMCU370C firmware (jarczakpawel V10.5
+// on the bench) ignores motion in the AMS lite role.
+//   feed:      03 00 c   the motor runs forward until stopped
+//   use:       07 7F c   channel c in use (no motion from idle)
+//   pre-pull:  09 3F c   ready to pull back (a short retract)
+//   pull:      pullRequest(), a short type 0x03 packet: pull the channel
+//              in use back by the firmware's own length (~96 mm on the
+//              bench), then idle
+//   stop:      00 00 FF  every channel idle (not one in use)
 constexpr uint8_t ST_MOVE = 0x03, MO_FEED = 0x00;
 constexpr uint8_t ST_USE = 0x07, MO_USE = 0x7F;
-constexpr uint8_t ST_STOP = 0x01, NO_CHANNEL = 0xFF;
+constexpr uint8_t ST_PREPULL = 0x09, MO_PREPULL = 0x3F;
+constexpr uint8_t ST_STOP = 0x00, NO_CHANNEL = 0xFF;
 // Reply use flag: 0 idle, 2 feeding or pulling back, 4 in use.
 constexpr uint8_t USE_IDLE = 0x00, USE_MOVING = 0x02;
 // The AMS number of a stock BMCU (always "A").
@@ -40,6 +43,9 @@ std::vector<uint8_t> heartbeat();
 // status, motion flags; channel 0-3 or NO_CHANNEL. 0x00 0x00 changes
 // nothing: a status query for that channel.
 std::vector<uint8_t> motion(uint8_t status, uint8_t flags, uint8_t channel);
+// The pull-back request: type 0x03, bytes AMS number, 03, FF, 00, 00 (this
+// type puts the channel before the motion byte).
+std::vector<uint8_t> pullRequest();
 
 struct MotionReply {
     uint8_t present = 0;        // bit c: channel c (0-3) has filament
@@ -80,6 +86,9 @@ public:
     static constexpr uint32_t MOVE_POLL_MS = 50;
     static constexpr uint32_t ROLE_RETRY_MS = 1000;
     static constexpr uint32_t STALL_MS = 3000;  // a move with no progress
+    static constexpr int MAX_MISSES = 3;        // replies missed in a row
+    static constexpr uint32_t OFFLINE_MS = 1000;     // and this long silent
+    static constexpr uint32_t MOVE_SILENT_MS = 1500; // a move gives up
     static constexpr float STOP_EARLY_MM = 0;   // run-on after stop (bench)
 
     bool online() const { return online_; }
@@ -92,6 +101,10 @@ public:
 
 private:
     enum Move { IDLE, FEED, PULL };
+    // A pull-back is three requests a poll apart (a BMCU drops a request
+    // that comes while it still sends its last reply): use, pre-pull, pull.
+    enum PullStage { P_USE, P_PRE, P_RUN };
+    static constexpr uint32_t STAGE_MS = 150;
     bool ensureRole();
     bool query(uint8_t channel);                    // status of one channel
     bool send(uint8_t status, uint8_t flags, uint8_t channel);
@@ -113,6 +126,11 @@ private:
     uint8_t stall_ = 0;
     Move move_ = IDLE;
     bool pullStopSent_ = false;
+    int misses_ = 0;
+    uint32_t lastReplyAt_ = 0;
+    uint32_t silentMs() const { return link_.nowMs() - lastReplyAt_; }
+    PullStage pullStage_ = P_RUN;
+    uint32_t stageAt_ = 0;
     int moveCh_ = 0;            // 1-4
     float target_ = 0, startM_ = 0, lastM_ = 0, movedAtProgress_ = 0;
     uint32_t lastProgress_ = 0;
