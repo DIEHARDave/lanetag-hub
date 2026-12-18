@@ -57,6 +57,7 @@ struct FakeUnit {
             snprintf(buf, sizeof buf, "F10 ok. FFS channel %ld feeding.", c);
             return buf;
         case 112: state = 5; return "F112 ok. yes.";
+        case 18: return "F18 ok";
         case 42: return "F42 ok.stepper_motor: 1 stepper_motor_irun: 20";
         }
         return "";
@@ -173,6 +174,10 @@ void testBroadcast() {
     expect(bus.units[1].log.back(), "F112", "stop to unit 1");
     m.handle("F42 T1 I20");
     expect(bus.units[0].log.back(), "F42 T1 I20", "current to unit 0");
+    m.handle("F24 C5");
+    expect(m.handle("F18"), "F18 ok", "unlock");
+    expect(bus.units[0].log.back(), "F18", "unlock to unit 0");
+    expect(bus.units[1].log.back(), "F18", "unlock to unit 1");
     expect(m.handle("F37"), "", "F37 refused");
     check(bus.units[0].log.back() != "F37", "F37 not forwarded");
 }

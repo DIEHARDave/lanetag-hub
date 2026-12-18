@@ -32,7 +32,7 @@ local channel `(c − 1) % 4 + 1`.
 | `C<c>` on a unit that does not answer | — | `F<n> ok. FFS channel not exist.` (F23/F24: `F<n> ok. no chan.`) |
 | `F13` | nothing: answered from background readings (below) | merged status (below) |
 | `F22` | asks every unit | `F22 ok. ffs_channels_insert: <merged mask>` |
-| `F15`, `F42`, `F43`, `F112` | sends to **every** unit (stop, reset, current) | the active unit's reply |
+| `F15`, `F18`, `F42`, `F43`, `F112` | sends to **every** unit (stop, unlock every lane, reset, current) | the active unit's reply |
 | `F37` (bootloader entry) | nothing | no reply |
 | any other F command (no `C`) | sends it to the active unit | its reply, unchanged |
 | `Z1` | — | `Z1 ok.` |
@@ -93,8 +93,9 @@ go to the unit while the host waits; a unit answers them within a few ms.
 
 ## Differences from the IFS Jacker
 
-- `F15`, `F42`, `F43`, `F112` go to every unit, not only the last used
-  one: a stop stops everything, and a current change reaches all motors.
+- `F15`, `F18`, `F42`, `F43`, `F112` go to every unit, not only the last used
+  one: a stop stops everything, an unlock frees every lane, and a current
+  change reaches all motors.
 - Every per-channel state is shifted, not only some.
 - `Z2` names `LaneTag Hub`; no `Z3`-`Z6` peripherals (planned).
 - `F37` is not forwarded: flashing a unit through lanetag-hub is not

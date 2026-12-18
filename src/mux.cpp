@@ -179,7 +179,8 @@ std::string Mux::handle(const std::string& raw) {
     case 13: return status();
     case 22: return insertMask();
     case 37: return "";         // bootloader entry: never passed to a unit
-    case 15: case 42: case 43: case 112:
+    case 15: case 18: case 42: case 43: case 112:
+        // F18 unlocks every lane of a unit: on the hub that is every unit
         return broadcast(line);
     }
     long chan;
