@@ -6,9 +6,9 @@ hub simulator (test/native/sim), which drives two simulated IFS units
 sees one 8-channel IFS and that commands land on the right unit.
 
     python3 test_hub_klipper.py --klipper ~/klipper \\
-        --python ~/klippy-env/bin/python --ifs-py ../../klipper/ifs.py
+        --python ~/klippy-env/bin/python --ifs-py ../../../lanetag-hub-klipper/ifs.py
 
-ifs.py must be the multi-channel version (kiln-os branch ifs-n-channels).
+ifs.py must be the multi-channel version (lanetag-hub-klipper's ifs.py).
 Linux / WSL only.
 """
 import argparse

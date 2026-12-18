@@ -63,8 +63,11 @@ Host support:
   channel: `/dev/ttyS4` for the IFS port, or the hub's
   `/dev/serial/by-id/...` name for USB. See its README, section "LaneTag
   Hub".
-- **Other Klipper printers**: Kiln OS's IFS module over the USB port; see
-  [klipper/README.md](klipper/README.md) (AFC works on top of it).
+- **Other Klipper printers**:
+  [lanetag-hub-klipper](https://github.com/DIEHARDave/lanetag-hub-klipper),
+  the IFS driver (Kiln OS's IFS module) and AFC's IFS unit with an
+  installer that finds the hub on USB. Run on Zmod or Kiln OS, it sets up
+  their own plugin instead.
 
 ## Build
 
@@ -89,14 +92,16 @@ make test                                  # the core against simulated units
 make sim && ./e2e.sh                       # end to end with fake_ifs.py
 ```
 
-Mainline Klipper with `klipper/ifs.py` against the simulator (needs a
-Klipper checkout with a linux-process `out/klipper.dict` and a Python with
-Klipper's requirements):
+Mainline Klipper with lanetag-hub-klipper's `ifs.py` against the
+simulator (needs a Klipper checkout with a linux-process
+`out/klipper.dict`, a Python with Klipper's requirements, and
+[lanetag-hub-klipper](https://github.com/DIEHARDave/lanetag-hub-klipper)
+cloned next to this repo):
 
 ```sh
 cd test/klipper
 python3 test_hub_klipper.py --klipper ~/klipper --python ~/klippy-env/bin/python \
-    --ifs-py ../../klipper/ifs.py
+    --ifs-py ../../../lanetag-hub-klipper/ifs.py
 ```
 
 ## Credits
@@ -108,5 +113,4 @@ and observed behavior; it contains no IFS Jacker code.
 
 ## License
 
-GNU GPLv3; see `LICENSE`. `klipper/ifs.py` comes from Kiln OS and is
-also GPLv3 (`klipper/LICENSE`).
+GNU GPLv3; see `LICENSE`.
