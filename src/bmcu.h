@@ -105,6 +105,9 @@ private:
     // that comes while it still sends its last reply): use, pre-pull, pull.
     enum PullStage { P_USE, P_PRE, P_RUN };
     static constexpr uint32_t STAGE_MS = 150;
+    // Pull-back cycles: done within this of the target; a cycle that moves
+    // less than PULL_MIN_CYCLE_MM ends the unload (strand out of the BMCU).
+    static constexpr float PULL_DONE_MM = 5, PULL_MIN_CYCLE_MM = 10;
     bool ensureRole();
     bool query(uint8_t channel);                    // status of one channel
     bool send(uint8_t status, uint8_t flags, uint8_t channel);
@@ -126,6 +129,7 @@ private:
     uint8_t stall_ = 0;
     Move move_ = IDLE;
     bool pullStopSent_ = false;
+    float pulledMm_ = 0;        // earlier pull-back cycles of this unload
     int misses_ = 0;
     uint32_t lastReplyAt_ = 0;
     uint32_t silentMs() const { return link_.nowMs() - lastReplyAt_; }

@@ -39,7 +39,7 @@ struct FakeBmcu : BambuLink {
     int current = 0;
     float meters[4] = {};
     float speed = 30;                   // mm/s while a motor runs
-    float pullMm = 200, pulled = 0;     // the firmware's pull-back length
+    float pullMm = 95, pulled = 0;      // the firmware's pull-back length
     uint8_t seq = 0;
     int heartbeats = 0, versionAsks = 0, motionAsks = 0, pullAsks = 0;
     int dropReplies = 0;                // skip this many motion replies
@@ -169,9 +169,9 @@ struct FakeBmcu : BambuLink {
             if (motion[ch] == IDLE) motion[ch] = USE;
         } else if (ch < 4 && st == 0x09 && fl == 0x3F) {
             if (ch == current && motion[ch] == USE) motion[ch] = PREPULL;
-        } else if (ch == 0xFF && st != 0x03 && st != 0x01 && !pulling
+        } else if (ch == 0xFF && st != 0x03 && st != 0x01
                    && motion[current] != USE && motion[current] != PREPULL) {
-            for (Motion& m : motion) m = IDLE;     // stop: not one in use
+            for (Motion& m : motion) m = IDLE;     // stop (ends a pull too)
         }   // 03 00 FF in this type: ignored (no pull) on the BMCU370C
         if (out) *out = reply(ch);
         return true;
@@ -261,16 +261,34 @@ void testUnload() {
     int polls = 0;
     while (ffsState(ask(u, "F13")) != 5 && polls++ < 2000) run(f, u, 10);
     float pulled = (m0 - f.meters[0]) * 1000;
-    // The firmware pulls its own length (200 mm) and a stop does not cut it
-    // short: the hub waits for it, without a fault.
-    check(fabsf(pulled - 200) < 5, "pulled the firmware's 200 mm", std::to_string(pulled));
+    // The firmware pulls 95 mm per request: two cycles, stopped at 120.
+    check(fabsf(pulled - 120) < 5, "pulled 120 mm in 95 mm cycles", std::to_string(pulled));
     check(ffsState(ask(u, "F13")) == 5, "ready after the pull-back, no fault");
-    check(f.pullAsks == 1, "pulled with one type 0x03 request, after use and pre-pull");
+    check(f.pullAsks == 2, "two pull requests, each after use and pre-pull",
+          std::to_string(f.pullAsks));
     std::string f21 = ask(u, "F21");
     int s1 = -1;
     size_t at = f21.find("silk: ");
     if (at != std::string::npos) sscanf(f21.c_str() + at, "silk: %d", &s1);
-    check(abs(s1 - 200) <= 5, "F21 counts the pull-back, not the idle reply's 0", f21);
+    check(abs(s1 - 120) <= 5, "F21 counts the pull-back, not the idle reply's 0", f21);
+
+    // A long unload keeps cycling: 610 mm (2 ft) in 95 mm pulls.
+    float m1 = f.meters[0];
+    ask(u, "F11 C1 L610");
+    polls = 0;
+    while (ffsState(ask(u, "F13")) != 5 && polls++ < 5000) run(f, u, 10);
+    float long1 = (m1 - f.meters[0]) * 1000;
+    check(fabsf(long1 - 610) < 8, "a 610 mm unload in cycles", std::to_string(long1));
+
+    // The strand leaves the BMCU: a cycle that hardly moves ends it.
+    f.present &= ~1;                    // channel 0 empty: motor turns idle
+    ask(u, "F11 C1 L500");
+    polls = 0;
+    while (ffsState(ask(u, "F13")) != 5 && ffsState(ask(u, "F13")) != 0x7f
+           && polls++ < 5000)
+        run(f, u, 10);
+    check(f.pullAsks < 12, "an empty channel does not cycle forever",
+          std::to_string(f.pullAsks));
 }
 
 void testStopAndStall() {

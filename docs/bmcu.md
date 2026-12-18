@@ -98,7 +98,9 @@ before it, low byte first. Packets from the printer: short ones flagged
 - **Pull-back:** after in use and pre-pull, a short type **`0x03`**
   request, bytes AMS number, `03`, `FF`, `00`, `00` (this type puts the
   channel before the motion byte). The BMCU pulls back by its own length
-  (about 96 mm on the bench) unless stopped sooner. `03 00 FF` in type
+  (`AMS_RETRACT_LEN`, a firmware build option from 95 to 500 mm; 95 mm on
+  the bench unit) unless stopped sooner, so the hub repeats the cycle for
+  longer unloads (610 mm = 7 cycles, ~0.4 s pause each). `03 00 FF` in type
   `0x04` is never answered. The three requests go a poll apart: the BMCU
   drops a request that arrives while it is still sending a reply.
 - **Status reply** (type `0x04`, 60 bytes): byte 9 channels with filament
@@ -119,7 +121,7 @@ before it, low byte first. Packets from the printer: short ones flagged
 | `F13` status | the hub's own state per channel (feeding, pulling, idle) and the reply's filament bits → `silk_state`; `FFS_state` uses the IFS per-channel load/unload codes |
 | `F24 C` select | remembered (each channel has its own motor) |
 | `F10 C L` load | feed on c, poll every ~50 ms, stop once the distance moved L mm |
-| `F11 C L` unload | in use, pre-pull, pull (a poll apart), stop at L mm or when the BMCU ends its own pull-back |
+| `F11 C L` unload | in use, pre-pull, pull (a poll apart), repeated until L mm, then stop; ends early if a cycle moves under 10 mm (strand out of the BMCU) |
 | `F39 C` release | stop |
 | `F112` stop | stop |
 | `F22` / `F23` | filament bits from the reply |
@@ -138,6 +140,7 @@ Bench diagnostics over USB: `Z92` (state, use flag, bus counters), `Z93`
 
 - Online, role, version and filament bits right after wiring the grounds.
 - `F11 C5 L50`: pulled 51 mm, stopped, ready, `F21` counted 51.
+- `F11 C5 L300`: four cycles, 301 mm in 10 s, ready.
 - During the protocol hunt a feed ran on for 1.4 m because the stop did not
   take (wrong role, wrong stop packet). Both are fixed and the stop is
   now confirmed from the reply.

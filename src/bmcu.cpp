@@ -188,21 +188,32 @@ void BmcuUnit::poll() {
         return;
     }
     if (move_ == PULL) {
-        // The firmware pulls back its own length; a stop may not cut it
-        // short. Ask once at the target, then wait for it to go idle.
+        // Each pull-back request moves at most the firmware's own retract
+        // length (95-500 mm, a firmware build option). Repeat the cycle
+        // until the target, ask for a stop there, and end early when a
+        // cycle hardly moves (the strand has left the BMCU's sensor).
         if (now - stageAt_ < STAGE_MS) return;      // let the pull start
         if (use_ == bmcu::USE_IDLE) {
-            total_[moveCh_ - 1] += moved;
+            pulledMm_ += moved;
+            bool more = pulledMm_ + STOP_EARLY_MM < target_ - PULL_DONE_MM
+                        && moved >= PULL_MIN_CYCLE_MM && !pullStopSent_;
+            if (more && send(bmcu::ST_USE, bmcu::MO_USE, uint8_t(moveCh_ - 1))) {
+                pullStage_ = P_USE;
+                stageAt_ = now;
+                lastProgress_ = now;
+                return;
+            }
+            total_[moveCh_ - 1] += pulledMm_;
             move_ = IDLE;
             state_ = STATE_READY;
             return;
         }
-        if (!pullStopSent_ && moved + STOP_EARLY_MM >= target_) {
+        if (!pullStopSent_ && pulledMm_ + moved + STOP_EARLY_MM >= target_) {
             send(bmcu::ST_STOP, 0x00, bmcu::NO_CHANNEL);
             pullStopSent_ = true;
         }
         if (now - lastProgress_ > STALL_MS) {
-            total_[moveCh_ - 1] += moved;
+            total_[moveCh_ - 1] += pulledMm_ + moved;
             stall_ |= 1 << (moveCh_ - 1);
             stop(STATE_FAULT);
         }
@@ -225,6 +236,7 @@ void BmcuUnit::startMove(Move m, int ch, float mm) {
     startM_ = lastM_;
     movedAtProgress_ = 0;
     pullStopSent_ = false;
+    pulledMm_ = 0;
     lastProgress_ = lastMovePoll_ = link_.nowMs();
     state_ = (m == FEED ? LOADING : UNLOADING) + STRIDE * (ch - 1);
 }
