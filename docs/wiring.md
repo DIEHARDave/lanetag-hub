@@ -124,6 +124,8 @@ example), or put a Schottky diode in the converter's 5 V line.
 | RP2040-Zero | GP4 / GP5 (UART1) | GP6, GP7, GP8, GP9 | GP0 / GP1 / GP2 (UART0) |
 | XIAO RP2350 | D6 (GP0) / D7 (GP1) | D0, D1, D2, D4 | D9 (GP4) / D3 (GP5) / D5 |
 | XIAO SAMD21 | D6 / D7 (SERCOM4) | D0, D1, D2, D3 | D4 / D5 / D8 (SERCOM2; UART pins fixed) |
+
+XIAO SAMD21 with BMCUs on stock firmware (docs/bmcu.md): their bus on D10 (TX) / D9 (RX), SERCOM0, one transceiver per BMCU, EN by unit position.
 | ESP32-C3 | GPIO4 / GPIO5 (UART1) | GPIO6, 7, 10, 3 | GPIO21 / GPIO20 / GPIO1 (UART0) |
 | ESP32-S3 | GPIO17 / GPIO18 (UART1) | GPIO4, 5, 6, 7 | GPIO15 / GPIO16 / GPIO8 (UART2) |
 

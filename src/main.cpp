@@ -8,6 +8,7 @@
 #endif
 
 #include "board.h"
+#include "bmcu.h"
 #include "mux.h"
 #include "units.h"
 #include "version.h"
@@ -26,6 +27,10 @@ Uart& ifsPort = IFS_SERIAL;
 // TX on pad 0, RX on pad 1.
 Uart hostPort(&sercom2, HOST_RX, HOST_TX, SERCOM_RX_PAD_1, UART_TX_PAD_0);
 #endif
+#if HAS_BAMBU_BUS
+// BMCUs on stock firmware: SERCOM0 on D10 (TX, pad 2) / D9 (RX, pad 1).
+Uart bambuPort(&sercom0, BAMBU_RX, BAMBU_TX, SERCOM_RX_PAD_1, UART_TX_PAD_2);
+#endif
 #else
 HardwareSerial ifsPort(IFS_UART_NUM);
 #if HOST_HAS_UART
@@ -40,6 +45,9 @@ Sercom* sercomOf(Stream& port) {
     if (&port == &ifsPort) return IFS_SERCOM;
 #if HOST_HAS_UART
     if (&port == &hostPort) return HOST_SERCOM;
+#endif
+#if HAS_BAMBU_BUS
+    if (&port == &bambuPort) return BAMBU_SERCOM;
 #endif
     return nullptr;             // USB
 }
@@ -134,36 +142,102 @@ private:
     int units_;
 };
 
+// Each unit's transceiver enable pin, by its position (unit 0 = channels
+// 1-4): an IFS's on the IFS bus, a BMCU's on the Bambu bus.
 const int enPins[MAX_UNITS] = IFS_EN_PINS;
 constexpr UnitType unitTypes[MAX_UNITS] = UNIT_TYPES;
 
-// IFS units among the first `n` (recursive: the ESP32 toolchain is C++11).
-constexpr int countIfs(int n = UNITS) {
-    return n == 0 ? 0 : countIfs(n - 1) + (unitTypes[n - 1] == UNIT_IFS);
+// Units of one type among the first `n` (recursive: the ESP32 toolchain is
+// C++11).
+constexpr int countType(UnitType t, int n = UNITS) {
+    return n == 0 ? 0 : countType(t, n - 1) + (unitTypes[n - 1] == t);
 }
 static_assert(UNITS >= 1 && UNITS <= MAX_UNITS, "UNITS must be 1-4");
-static_assert(countIfs() == UNITS,
-              "BMCU unit types are not implemented yet (docs/bmcu.md)");
+static_assert(countType(UNIT_BMCU_KLIPPER) == 0,
+              "BMCU-Klipper units are not implemented yet (docs/bmcu.md)");
+#ifndef HAS_BAMBU_BUS
+#define HAS_BAMBU_BUS 0
+#endif
+static_assert(HAS_BAMBU_BUS || countType(UNIT_BMCU_BAMBU) == 0,
+              "this board has no Bambu bus for BMCUs yet (docs/bmcu.md)");
 
-Rs485Bus ifsBus(ifsPort, enPins, countIfs());
+int ifsEn[MAX_UNITS];           // EN of IFS unit i (filled by setupUnits)
+Rs485Bus ifsBus(ifsPort, ifsEn, countType(UNIT_IFS));
 IfsUnit* ifsUnits[MAX_UNITS] = {};
+
+#if HAS_BAMBU_BUS
+// The BMCUs, one RS-485 transceiver each on one UART, switched like the
+// IFS units' (only one RO drives RX). The hub is the bus master: a packet
+// out, then the reply until the parser has a whole one.
+class BambuRs485 : public BambuLink {
+public:
+    void begin() {
+        for (int i = 0; i < count_; i++) {
+            pinMode(en_[i], OUTPUT);
+            digitalWrite(en_[i], EN_TX_LEVEL);
+        }
+    }
+    void add(int en) { en_[count_++] = en; }
+
+    bool exchange(int index, const std::vector<uint8_t>& packet,
+                  bambu::Packet* reply) override {
+        while (bambuPort.available()) bambuPort.read();
+        direction(index, EN_TX_LEVEL, EN_RX_LEVEL);
+        sendStart(bambuPort);
+        bambuPort.write(packet.data(), packet.size());
+        sendDone(bambuPort);
+        bool got = false;
+        if (reply) {
+            direction(index, EN_RX_LEVEL, EN_TX_LEVEL);
+            bambu::Parser parser;
+            uint32_t start = millis();
+            while (!got && millis() - start < BAMBU_REPLY_MS) {
+                if (bambuPort.available())
+                    got = parser.feed(uint8_t(bambuPort.read()), *reply);
+            }
+        }
+        direction(index, EN_TX_LEVEL, EN_TX_LEVEL);
+        return reply ? got : true;
+    }
+    uint32_t nowMs() override { return millis(); }
+
+private:
+    void direction(int index, int target, int others) {
+        for (int i = 0; i < count_; i++)
+            digitalWrite(en_[i], i == index ? target : others);
+    }
+    int en_[MAX_UNITS] = {};
+    int count_ = 0;
+};
+BambuRs485 bambuLink;
+#endif
+UnitDriver* bmcuUnits[MAX_UNITS] = {};
+
 MixedBus bus;
 Mux mux_(bus, UNITS);
 
-// Unit drivers in channel order; IFS units take the IFS bus slots in turn.
+// Unit drivers in channel order; each takes the next slot on its bus.
 void setupUnits() {
-    int ifsIndex = 0;
+    int ifsIndex = 0, bmcuIndex = 0;
     for (int u = 0; u < UNITS; u++) {
         switch (unitTypes[u]) {
         case UNIT_IFS:
+            ifsEn[ifsIndex] = enPins[u];
             ifsUnits[u] = new IfsUnit(ifsBus, ifsIndex++);
             bus.set(u, ifsUnits[u]);
             break;
         case UNIT_BMCU_BAMBU:
+#if HAS_BAMBU_BUS
+            bambuLink.add(enPins[u]);
+            bmcuUnits[u] = new BmcuUnit(bambuLink, bmcuIndex++);
+            bus.set(u, bmcuUnits[u]);
+#endif
+            break;
         case UNIT_BMCU_KLIPPER:
             break;              // refused at build time until implemented
         }
     }
+    (void)bmcuIndex;
 }
 
 // One link to the printer. A command ends at '\n' or, like the IFS's own
@@ -344,6 +418,9 @@ void beginPort(decltype(ifsPort)& port, int tx, int rx) {
 #if defined(ARDUINO_ARCH_SAMD) && HOST_HAS_UART
 void SERCOM2_Handler() { hostPort.IrqHandler(); }
 #endif
+#if HAS_BAMBU_BUS
+void SERCOM0_Handler() { bambuPort.IrqHandler(); }
+#endif
 
 void setup() {
 #if defined(ARDUINO_ARCH_RP2040)
@@ -355,8 +432,14 @@ void setup() {
     Serial.begin(IFS_BAUD);
 #endif
     beginPort(ifsPort, IFS_TX, IFS_RX);
+    setupUnits();               // fills the EN tables first
     ifsBus.begin();
-    setupUnits();
+#if HAS_BAMBU_BUS
+    if (countType(UNIT_BMCU_BAMBU)) {
+        bambuPort.begin(BAMBU_BAUD, SERIAL_8E1);
+        bambuLink.begin();
+    }
+#endif
 #if HOST_HAS_UART
     uartHost.begin();
     beginPort(hostPort, HOST_TX, HOST_RX);
@@ -373,6 +456,10 @@ void loop() {
     uartHost.poll();
     idle = idle && uartHost.idle();
 #endif
-    // Unit status in the background, so F13 is answered at once.
-    if (idle) mux_.refresh(millis());
+    // Unit status in the background, so F13 is answered at once; BMCUs'
+    // heartbeat and running moves.
+    if (idle) {
+        bus.poll();
+        mux_.refresh(millis());
+    }
 }

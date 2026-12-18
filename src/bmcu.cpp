@@ -1,0 +1,252 @@
+#include "bmcu.h"
+
+#include <cmath>
+#include <cstdarg>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+
+namespace bmcu {
+
+std::vector<uint8_t> versionRequest(uint16_t seq) {
+    bambu::Packet p;
+    p.isLong = true;
+    p.flag = FLAG_LONG;
+    p.seq = seq;
+    p.target = bambu::ADDR_AMS_LITE;   // makes the BMCU an AMS lite
+    p.source = bambu::ADDR_MC;
+    p.cmd = CMD_VERSION;
+    p.data = {AMS_NUM};
+    return bambu::encode(p);
+}
+
+std::vector<uint8_t> heartbeat() {
+    bambu::Packet p;
+    p.flag = FLAG_SHORT;
+    p.type = T_HEARTBEAT;
+    return bambu::encode(p);
+}
+
+std::vector<uint8_t> motion(uint8_t status, uint8_t flags, uint8_t channel) {
+    bambu::Packet p;
+    p.flag = FLAG_SHORT;
+    p.type = T_MOTION;
+    // bytes 5-9 of the packet: AMS number, status, motion, 0, channel
+    p.data = {AMS_NUM, status, flags, 0, channel};
+    return bambu::encode(p);
+}
+
+bool parseMotion(const bambu::Packet& p, MotionReply& out) {
+    // data[i] is packet byte i + 5: filament bits at 9, channel at 12, the
+    // channel's block at 17 (AMS number, 0, use flag, channel, meters)
+    if (p.isLong || p.type != T_MOTION || p.data.size() < 21) return false;
+    out.present = p.data[4] & 0x0F;
+    out.channel = p.data[7];
+    memcpy(&out.meters, &p.data[16], 4);    // float32, little-endian
+    return true;
+}
+
+bool parseVersion(const bambu::Packet& p, Version& out) {
+    if (!p.isLong || p.cmd != CMD_VERSION || p.data.size() < 5) return false;
+    memcpy(out.number, p.data.data(), 4);
+    out.name.clear();
+    for (size_t i = 4; i < p.data.size() && i < 20 && p.data[i]; i++)
+        out.name += char(p.data[i]);
+    return true;
+}
+
+}  // namespace bmcu
+
+namespace {
+
+// IFS per-channel activity codes (docs/protocol.md): base + 11 * (c - 1)
+constexpr int STATE_READY = 5, STATE_FAULT = 0x7f;
+constexpr int LOADING = 10, UNLOADING = 14, STRIDE = 11;
+
+long param(const std::string& line, char p, long def) {
+    for (size_t i = 1; i + 1 < line.size(); i++)
+        if (line[i] == p && line[i - 1] == ' ')
+            return strtol(line.c_str() + i + 1, nullptr, 10);
+    return def;
+}
+
+std::string fmt(const char* f, ...) __attribute__((format(printf, 1, 2)));
+std::string fmt(const char* f, ...) {
+    char buf[200];
+    va_list ap;
+    va_start(ap, f);
+    vsnprintf(buf, sizeof buf, f, ap);
+    va_end(ap);
+    return buf;
+}
+
+}  // namespace
+
+bool BmcuUnit::ensureRole() {
+    if (roleSet_) return true;
+    uint32_t now = link_.nowMs();
+    if (lastRoleTry_ && now - lastRoleTry_ < ROLE_RETRY_MS) return false;
+    lastRoleTry_ = now;
+    bambu::Packet reply;
+    if (!link_.exchange(index_, bmcu::versionRequest(seq_++), &reply)
+            || !bmcu::parseVersion(reply, version_))
+        return false;
+    roleSet_ = true;
+    return true;
+}
+
+bool BmcuUnit::send(uint8_t status, uint8_t flags, uint8_t channel) {
+    bambu::Packet reply;
+    bmcu::MotionReply m;
+    if (!link_.exchange(index_, bmcu::motion(status, flags, channel), &reply)
+            || !bmcu::parseMotion(reply, m)) {
+        online_ = false;
+        roleSet_ = false;           // a power cycle forgets the role
+        return false;
+    }
+    online_ = true;
+    present_ = m.present;
+    if (m.channel < 4) lastM_ = m.meters;
+    return true;
+}
+
+bool BmcuUnit::query(uint8_t channel) { return send(0x00, 0x00, channel); }
+
+void BmcuUnit::poll() {
+    uint32_t now = link_.nowMs();
+    if (!ensureRole()) {
+        online_ = false;
+        return;
+    }
+    if (!beatYet_ || now - lastBeat_ >= BEAT_MS) {
+        link_.exchange(index_, bmcu::heartbeat(), nullptr);
+        lastBeat_ = now;
+        beatYet_ = true;
+        if (move_ == IDLE) query(selected_ ? uint8_t(selected_ - 1) : 0);
+    }
+    if (move_ == IDLE || now - lastMovePoll_ < MOVE_POLL_MS) return;
+    lastMovePoll_ = now;
+    if (!query(uint8_t(moveCh_ - 1))) {
+        stop(STATE_FAULT);
+        return;
+    }
+    float moved = fabsf(lastM_ - startM_) * 1000.f;
+    if (moved - movedAtProgress_ > 0.5f) {     // still moving
+        movedAtProgress_ = moved;
+        lastProgress_ = now;
+    }
+    if (moved + STOP_EARLY_MM >= target_) {
+        total_[moveCh_ - 1] += moved;
+        stop(STATE_READY);
+    } else if (now - lastProgress_ > STALL_MS) {
+        total_[moveCh_ - 1] += moved;
+        stall_ |= 1 << (moveCh_ - 1);
+        stop(STATE_FAULT);      // stalled, as an IFS reports it
+    }
+}
+
+void BmcuUnit::startMove(Move m, int ch, float mm) {
+    move_ = m;
+    moveCh_ = ch;
+    target_ = mm;
+    startM_ = lastM_;
+    movedAtProgress_ = 0;
+    lastProgress_ = lastMovePoll_ = link_.nowMs();
+    state_ = (m == FEED ? LOADING : UNLOADING) + STRIDE * (ch - 1);
+}
+
+void BmcuUnit::stop(int state) {
+    send(bmcu::ST_STOP, 0x00, bmcu::NO_CHANNEL);
+    move_ = IDLE;
+    state_ = state;
+}
+
+std::string BmcuUnit::statusLine() const {
+    return fmt("F13 ok. FFS_state: %d silk_state: %d chan: %d "
+               "ffs_channels_insert: 0 stall_state: %d jinsi_GCONF: 00000000 "
+               "qiehuan_GCONF: 00000000", state_, present_, selected_, stall_);
+}
+
+bool BmcuUnit::command(const std::string& line, std::string& reply) {
+    reply.clear();
+    poll();
+    if (!online_) return false;     // the core then counts the unit missing
+    size_t at = line.find('F');
+    if (at == std::string::npos) return false;
+    int f = atoi(line.c_str() + at + 1);
+    long c = param(line, 'C', 0);
+    switch (f) {
+    case 13: reply = statusLine(); break;
+    case 19: reply = "F19 ok. four color. version: 3.0.7"; break;
+    case 20: reply = "F20 ok."; break;
+    case 14: reply = fmt("F14 ok. stall: %d %d %d %d", stall_ & 1, stall_ >> 1 & 1,
+                         stall_ >> 2 & 1, stall_ >> 3 & 1); break;
+    case 21:
+        reply = fmt("F21 ok.\r\n silk: %d %d %d %d \r\n stall: 0 0 0 0",
+                    int(total_[0]), int(total_[1]), int(total_[2]), int(total_[3]));
+        break;
+    case 22: reply = "F22 ok. ffs_channels_insert: 0"; break;
+    case 15:
+        if (move_ != IDLE) stop(STATE_READY);
+        state_ = STATE_READY;
+        stall_ = 0;
+        reply = "F15 ok.";
+        break;
+    case 18:
+        if (move_ != IDLE) stop(STATE_READY);
+        reply = "F18 ok";
+        break;
+    case 112:
+        if (state_ == STATE_FAULT) {
+            reply = "F112 ok. error.";
+            break;
+        }
+        stop(STATE_READY);
+        reply = "F112 ok. yes.";
+        break;
+    case 23: case 24:
+        if (c < 1 || c > 4) {
+            reply = fmt("F%d ok. no chan.", f);
+            break;
+        }
+        if (f == 24) selected_ = int(c);
+        reply = fmt("F%d ok. chan %ld.", f, c);
+        break;
+    case 42: case 43:
+        reply = fmt("F%d ok.stepper_motor: %ld stepper_motor_irun: %ld", f,
+                    param(line, 'T', 0), param(line, 'I', 0));
+        break;
+    case 10: case 11: case 39: {
+        int ch = c ? int(c) : selected_;
+        if (state_ != STATE_READY && !(f == 39 && state_ != STATE_FAULT)) {
+            reply = fmt("F%d ok. FFS not ready.", f);
+            break;
+        }
+        if (!ch) {
+            reply = fmt("F%d ok. No channel selected.", f);
+            break;
+        }
+        if (ch < 1 || ch > 4) {
+            reply = fmt("F%d ok. FFS channel not exist.", f);
+            break;
+        }
+        if (f == 39) {              // release: nothing clamps on a BMCU
+            if (move_ != IDLE) stop(STATE_READY);
+            reply = fmt("F39 ok. FFS channel %d release.", ch);
+            break;
+        }
+        selected_ = ch;
+        float mm = fabsf(float(param(line, 'L', 100)));
+        bool feed = f == 10;
+        if (!send(bmcu::ST_MOVE, feed ? bmcu::MO_FEED : bmcu::MO_PULL, uint8_t(ch - 1)))
+            return false;
+        startMove(feed ? FEED : PULL, ch, mm);
+        reply = feed ? fmt("F10 ok. FFS channel %d feeding.", ch)
+                     : fmt("F11 ok. FFS channel %d exiting.", ch);
+        break;
+    }
+    default:
+        return false;               // an IFS stays silent too
+    }
+    return true;
+}

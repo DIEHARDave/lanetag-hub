@@ -51,6 +51,12 @@
 #define HOST_TX 4
 #define HOST_RX 5
 #define HOST_EN 8
+// BMCUs on stock firmware (UNIT_BMCU_BAMBU): their bus on SERCOM0 = D10
+// (TX) / D9 (RX); each BMCU's transceiver EN is its unit's EN pin.
+#define HAS_BAMBU_BUS 1
+#define BAMBU_SERCOM SERCOM0
+#define BAMBU_TX 10
+#define BAMBU_RX 9
 
 #elif defined(LANETAG_BOARD_ESP32_C3)
 // ESP32-C3 SuperMini / DevKitM. USB is the built-in USB Serial/JTAG, so
@@ -95,8 +101,9 @@
 #endif
 #endif
 #ifndef UNIT_TYPES
-// Type of unit 0, 1, ... in channel order (src/units.h). IFS units take
-// IFS_EN_PINS in the order they appear here.
+// Type of unit 0, 1, ... in channel order (src/units.h): UNIT_IFS, or
+// UNIT_BMCU_BAMBU (a BMCU on stock firmware, boards with HAS_BAMBU_BUS).
+// Unit u's transceiver uses IFS_EN_PINS[u], whatever its type.
 #define UNIT_TYPES {UNIT_IFS, UNIT_IFS, UNIT_IFS, UNIT_IFS}
 #endif
 #ifndef IFS_BAUD
@@ -107,6 +114,12 @@
 #endif
 #ifndef UNIT_REPLY_MS
 #define UNIT_REPLY_MS 80        // wait this long for a unit's first byte
+#endif
+#ifndef BAMBU_BAUD
+#define BAMBU_BAUD 1250000      // the BMCU firmware's bus speed, 8E1
+#endif
+#ifndef BAMBU_REPLY_MS
+#define BAMBU_REPLY_MS 20       // wait this long for a BMCU's reply
 #endif
 #ifndef REPLY_GAP_US
 #define REPLY_GAP_US 3000       // a reply ends after this much silence

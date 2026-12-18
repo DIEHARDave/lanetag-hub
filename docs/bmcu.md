@@ -6,10 +6,31 @@ to a Bambu printer as an AMS lite. LaneTag Hub will drive BMCUs as units
 next to IFS units, so channels 1-8 can be two IFS and 9-12 a BMCU, all
 behind one IFS-style link.
 
-> **Status:** framing only. `src/bambu_bus.*` builds and parses Bambu bus
-> packets (CRCs checked against packets from BMCU firmware). The BMCU
-> drivers are not written; a build with a BMCU unit type stops with a
-> message. No BMCU has been tested.
+> **Status:** stock-firmware BMCUs (`UNIT_BMCU_BAMBU`) are written and
+> tested against a simulated BMCU that follows the firmware below
+> (`test/native/bmcu_test.cpp`), on the XIAO SAMD21 only (the board with a
+> free UART for the Bambu bus). Not yet run with a real BMCU.
+> BMCU-Klipper units are not written; a build with one stops with a message.
+
+## Build and wire (XIAO SAMD21)
+
+Set the unit types in `src/board.h` or as a build flag, e.g. two IFS units
+and a BMCU (channels 9-12):
+
+```
+#define UNITS 3
+#define UNIT_TYPES {UNIT_IFS, UNIT_IFS, UNIT_BMCU_BAMBU, UNIT_IFS}
+```
+
+| BMCU bus | XIAO SAMD21 |
+|---|---|
+| a 3.3 V MAX3485 module per BMCU: RXD (DI) | **D10** (TX) |
+| its TXD (RO) | **D9** (RX) |
+| its EN (DE+RE) | the unit's EN pin (D0-D3, by the unit's position) |
+| A / B | the BMCU's bus pair (pinout of its 4-pin connector: to be measured) |
+| GND | hub GND and the BMCU's GND |
+
+1,250,000 baud 8E1. The BMCU needs its own 24 V; the hub only talks to it.
 
 ## Unit types
 

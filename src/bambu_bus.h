@@ -20,8 +20,9 @@ constexpr size_t SHORT_HEADER = 5;      // through the type byte
 constexpr size_t LONG_HEADER = 13;      // through the command id
 constexpr size_t MAX_PACKET = 1000;
 
-// Bus addresses (16-bit fields on the wire).
-constexpr uint16_t ADDR_MC = 0x03, ADDR_AMS = 0x07, ADDR_AMS_LITE = 0x12;
+// Bus addresses: 16-bit fields of long packets, as the BMCU firmware
+// compares them (an AMS is 0x0700, an AMS lite 0x1200).
+constexpr uint16_t ADDR_MC = 0x0300, ADDR_AMS = 0x0700, ADDR_AMS_LITE = 0x1200;
 
 // Short packet types (AMS lite / BMCU).
 constexpr uint8_t T_MOTION_SHORT = 0x03, T_MOTION = 0x04, T_ONLINE = 0x05,

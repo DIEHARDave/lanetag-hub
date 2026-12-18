@@ -1,0 +1,319 @@
+// Native tests of the BMCU unit (src/bmcu.*) against a simulated BMCU that
+// behaves like its stock firmware as read from krrr/BMCU370 (docs/bmcu.md):
+// no role = motion requests ignored, offline after 1 s without heartbeat,
+// AMS number fixed at 0, AMS lite flags, distance counter negated.
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <vector>
+
+#include "bmcu.h"
+#include "mux.h"
+#include "units.h"
+
+namespace {
+
+int failures = 0, checks = 0;
+
+void check(bool ok, const char* what, const std::string& got = "") {
+    checks++;
+    if (ok) return;
+    failures++;
+    printf("FAIL: %s%s%s\n", what, got.empty() ? "" : "\n  got: ", got.c_str());
+}
+
+// ---- the simulated BMCU -----------------------------------------------------
+
+struct FakeBmcu : BambuLink {
+    enum Motion { IDLE, FEED, PULL };
+    uint32_t clock = 1000;
+    uint16_t role = 0;                  // 0, 0x0700, 0x1200
+    uint32_t lastBeat = 0;
+    bool beatSeen = false, powered = true, jammed = false;
+    uint8_t present = 0b0101;           // channels 0 and 2 have filament
+    Motion motion[4] = {};
+    int current = 0;
+    float meters[4] = {};
+    float speed = 30;                   // mm/s while a motor runs
+    uint8_t seq = 0;
+    int heartbeats = 0, versionAsks = 0, motionAsks = 0;
+    std::vector<std::vector<uint8_t>> sent;
+
+    uint32_t nowMs() override { return clock; }
+
+    bool online() const { return beatSeen && clock - lastBeat <= 1000; }
+
+    void advance(uint32_t ms) {
+        for (uint32_t t = 0; t < ms; t += 10) {
+            clock += 10;
+            if (!online()) {            // offline: motors stop
+                for (Motion& m : motion) m = IDLE;
+                continue;
+            }
+            for (int c = 0; c < 4; c++) {
+                if (motion[c] == IDLE || jammed || !(present >> c & 1)) continue;
+                float d = speed * 0.010f / 1000.f;      // meters per 10 ms
+                meters[c] += motion[c] == FEED ? d : -d;
+            }
+        }
+    }
+
+    bambu::Packet reply(uint8_t channel) {
+        bambu::Packet p;
+        p.flag = uint8_t(0xC0 | (seq++ & 7) << 3);
+        p.type = bambu::T_MOTION;
+        p.data.assign(60 - 7, 0);       // the firmware's 60-byte reply
+        p.data[0] = 0;                  // AMS number
+        p.data[4] = present;
+        p.data[7] = channel;
+        p.data[12] = 0;
+        if (channel < 4) {
+            float m = -meters[channel]; // AMS lite: negated
+            memcpy(&p.data[16], &m, 4);
+        }
+        return p;
+    }
+
+    bool exchange(int, const std::vector<uint8_t>& bytes,
+                  bambu::Packet* out) override {
+        sent.push_back(bytes);
+        if (!powered) return false;
+        bambu::Parser parser;
+        bambu::Packet p;
+        bool got = false;
+        for (uint8_t b : bytes) got = parser.feed(b, p) || got;
+        if (!got) return false;
+        if (p.isLong) {
+            if (p.target == 0x0700 || p.target == 0x1200) role = p.target;
+            if (p.cmd == 0x0103 && !p.data.empty() && p.data[0] == 0 && out) {
+                versionAsks++;
+                bambu::Packet v;
+                v.isLong = true;
+                v.flag = 0x00;
+                v.seq = p.seq;
+                v.target = p.source;
+                v.source = p.target;
+                v.cmd = p.cmd;
+                const char* name = role == 0x1200 ? "AMS_F102" : "AMS08";
+                v.data = {0x04, 0x03, 0x02, 0x01};
+                for (int i = 0; i < 17; i++)
+                    v.data.push_back(i < int(strlen(name)) ? name[i] : 0);
+                *out = v;
+                return true;
+            }
+            return false;
+        }
+        if ((bytes.size() > 1 && bytes[1] != 0xC5)) return false;
+        if (p.type == bambu::T_HEARTBEAT) {
+            heartbeats++;
+            lastBeat = clock;
+            beatSeen = true;
+            return true;                // no reply
+        }
+        if (p.type != bambu::T_MOTION || p.data.size() < 5) return false;
+        if (role != 0x1200 || p.data[0] != 0) return false;   // ignored
+        motionAsks++;
+        uint8_t st = p.data[1], fl = p.data[2], ch = p.data[4];
+        if (ch < 4 && st == 0x03 && fl == 0xBF) {
+            for (Motion& m : motion) m = IDLE;
+            current = ch;
+            motion[ch] = FEED;
+        } else if (ch < 4 && st == 0x03 && fl == 0x3F) {
+            motion[ch] = PULL;
+        } else if (ch == 0xFF && st == 0x01) {
+            for (Motion& m : motion) m = IDLE;
+        }
+        if (out) *out = reply(ch);
+        return true;
+    }
+};
+
+// Polls the unit every `step` ms for `ms`, as the board's loop does.
+void run(FakeBmcu& f, BmcuUnit& u, uint32_t ms, uint32_t step = 10) {
+    for (uint32_t t = 0; t < ms; t += step) {
+        f.advance(step);
+        u.poll();
+    }
+}
+
+std::string ask(BmcuUnit& u, const char* cmd) {
+    std::string r;
+    if (!u.command(cmd, r)) return "<silent>";
+    return r;
+}
+
+int ffsState(const std::string& f13) {
+    size_t at = f13.find("FFS_state: ");
+    return at == std::string::npos ? -1 : atoi(f13.c_str() + at + 11);
+}
+
+// ---- tests ------------------------------------------------------------------
+
+void testPackets() {
+    // Short printer packets carry 0xC5, long ones 0x05 (what the BMCU checks)
+    std::vector<uint8_t> hb = bmcu::heartbeat(), mo = bmcu::motion(3, 0xBF, 2);
+    check(hb[0] == 0x3D && hb[1] == 0xC5 && hb[4] == 0x20, "heartbeat 3D C5 .. .. 20");
+    check(mo[1] == 0xC5 && mo[4] == 0x04 && mo[5] == 0 && mo[6] == 3 && mo[7] == 0xBF
+          && mo[9] == 2, "motion: AMS 0, flags 03 BF, channel at byte 9");
+    std::vector<uint8_t> v = bmcu::versionRequest(7);
+    check(v[1] == 0x05 && v[7] == 0x00 && v[8] == 0x12 && v[11] == 0x03 && v[12] == 0x01
+          && v[13] == 0, "version: long, target 0x1200 LE, cmd 0x0103, AMS 0");
+    bambu::Packet p;
+    bambu::Parser parser;
+    bool ok = false;
+    for (uint8_t b : v) ok = parser.feed(b, p) || ok;
+    check(ok && p.isLong && p.target == 0x1200 && p.cmd == 0x0103, "version round-trips");
+}
+
+void testRoleAndHeartbeat() {
+    FakeBmcu f;
+    BmcuUnit u(f, 0);
+    std::string st = ask(u, "F13");
+    check(f.role == 0x1200, "first poll gives the BMCU the AMS lite role");
+    check(u.version().name == "AMS_F102", "version reply read", u.version().name);
+    check(st.compare(0, 6, "F13 ok") == 0, "F13 answered once online", st);
+    check(ffsState(st) == 5, "ready", st);
+    check(st.find("silk_state: 5 ") != std::string::npos, "filament bits 0b0101", st);
+    run(f, u, 5000);
+    check(f.online(), "heartbeats keep it online for 5 s");
+    check(f.heartbeats >= 15 && f.heartbeats <= 20, "about every 300 ms",
+          std::to_string(f.heartbeats));
+}
+
+void testLoadStopsAtLength() {
+    FakeBmcu f;
+    BmcuUnit u(f, 0);
+    ask(u, "F13");
+    std::string r = ask(u, "F10 C3 L300 S600");
+    check(r == "F10 ok. FFS channel 3 feeding.", "F10 reply as an IFS", r);
+    check(f.motion[2] == FakeBmcu::FEED, "BMCU feeds channel 3 (index 2)");
+    check(ffsState(ask(u, "F13")) == 10 + 11 * 2, "F13: channel 3 loading");
+    float m0 = f.meters[2];
+    int polls = 0;
+    while (ffsState(ask(u, "F13")) != 5 && polls++ < 2000) run(f, u, 10);
+    float fed = (f.meters[2] - m0) * 1000;
+    check(f.motion[2] == FakeBmcu::IDLE, "stopped");
+    check(fabsf(fed - 300) < 5, "stopped at 300 mm", std::to_string(fed));
+    std::string f21 = ask(u, "F21");
+    int s1 = -1, s2 = -1, s3 = -1, s4 = -1;
+    size_t at = f21.find("silk: ");
+    if (at != std::string::npos) sscanf(f21.c_str() + at, "silk: %d %d %d %d", &s1, &s2, &s3, &s4);
+    check(s1 == 0 && s2 == 0 && abs(s3 - 300) <= 5 && s4 == 0, "F21 counts the mm", f21);
+}
+
+void testUnload() {
+    FakeBmcu f;
+    BmcuUnit u(f, 0);
+    ask(u, "F13");
+    check(ask(u, "F11 C1 L120") == "F11 ok. FFS channel 1 exiting.", "F11 reply");
+    check(ffsState(ask(u, "F13")) == 14, "channel 1 unloading");
+    float m0 = f.meters[0];
+    int polls = 0;
+    while (ffsState(ask(u, "F13")) != 5 && polls++ < 2000) run(f, u, 10);
+    float pulled = (m0 - f.meters[0]) * 1000;
+    check(fabsf(pulled - 120) < 5, "pulled 120 mm", std::to_string(pulled));
+}
+
+void testStopAndStall() {
+    FakeBmcu f;
+    BmcuUnit u(f, 0);
+    ask(u, "F13");
+    ask(u, "F10 C1 L1000");
+    run(f, u, 500);
+    check(ask(u, "F112") == "F112 ok. yes.", "F112 mid-move");
+    check(f.motion[0] == FakeBmcu::IDLE && ffsState(ask(u, "F13")) == 5,
+          "F112 stops the motor at once");
+
+    f.jammed = true;
+    ask(u, "F10 C1 L300");
+    run(f, u, 3500);
+    std::string st = ask(u, "F13");
+    check(ffsState(st) == 0x7f, "no progress for 3 s: fault", st);
+    check(st.find("stall_state: 1") != std::string::npos, "stall bit of channel 1", st);
+    check(f.motion[0] == FakeBmcu::IDLE, "motor stopped on the fault");
+    check(ask(u, "F112") == "F112 ok. error.", "F112 in fault says error");
+    check(ask(u, "F10 C1 L10") == "F10 ok. FFS not ready.", "no move while faulted");
+    check(ask(u, "F15") == "F15 ok." && ffsState(ask(u, "F13")) == 5, "F15 clears it");
+}
+
+void testRefusalsAndSelect() {
+    FakeBmcu f;
+    BmcuUnit u(f, 0);
+    check(ask(u, "F24 C2") == "F24 ok. chan 2.", "select");
+    check(ask(u, "F24 C5") == "F24 ok. no chan.", "select out of range");
+    check(ask(u, "F10 C9 L10") == "F10 ok. FFS channel not exist.", "load out of range");
+    check(ask(u, "F99") == "<silent>", "unknown command: silent like an IFS");
+    check(ask(u, "F39 C2") == "F39 ok. FFS channel 2 release.", "release");
+}
+
+void testOffline() {
+    FakeBmcu f;
+    BmcuUnit u(f, 0);
+    ask(u, "F13");
+    f.powered = false;
+    check(ask(u, "F13") == "<silent>" || (run(f, u, 400), ask(u, "F13") == "<silent>"),
+          "a BMCU that stops answering counts as missing");
+    f.powered = true;
+    f.role = 0;                          // it was power-cycled: no role
+    f.beatSeen = false;
+    run(f, u, 1200);
+    check(ask(u, "F13").compare(0, 6, "F13 ok") == 0 && f.role == 0x1200,
+          "back, and given its role again");
+}
+
+// One IFS and one BMCU behind the hub: channels 1-4 and 5-8.
+struct FakeIfs : UnitDriver {
+    std::string last;
+    UnitType type() const override { return UNIT_IFS; }
+    bool command(const std::string& cmd, std::string& reply) override {
+        last = cmd;
+        if (cmd.compare(0, 3, "F13") == 0) {
+            reply = "F13 ok. FFS_state: 5 silk_state: 3 chan: 0 ffs_channels_insert: 0 "
+                    "stall_state: 0 jinsi_GCONF: 000001c0 qiehuan_GCONF: 000001c0";
+            return true;
+        }
+        reply = "F24 ok. chan 1.";
+        return true;
+    }
+};
+
+void testMixed() {
+    FakeBmcu f;
+    BmcuUnit bmcuUnit(f, 0);
+    FakeIfs ifs;
+    MixedBus bus;
+    bus.set(0, &ifs);
+    bus.set(1, &bmcuUnit);
+    Mux m(bus, 2);
+    std::string st = m.handle("F13");
+    // IFS bits 0b0011, BMCU 0b0101 shifted by 4
+    check(st.find("silk_state: 83 ") != std::string::npos, "merged filament bits", st);
+    check(st.find("channel_count: 8") != std::string::npos, "8 channels", st);
+    std::string r = m.handle("F10 C7 L50");
+    check(r == "F10 ok. FFS channel 7 feeding.", "C7 goes to the BMCU as its 3", r);
+    check(f.motion[2] == FakeBmcu::FEED, "BMCU channel index 2 feeds");
+    st = m.handle("F13");
+    check(st.find("FFS_state: 76 ") != std::string::npos,
+          "loading code moved to channel 7 (32 + 44)", st);
+    for (int i = 0; i < 400 && f.motion[2] == FakeBmcu::FEED; i++) {
+        f.advance(10);
+        bus.poll();
+    }
+    check(f.motion[2] == FakeBmcu::IDLE, "MixedBus::poll ends the move");
+}
+
+}  // namespace
+
+int main() {
+    testPackets();
+    testRoleAndHeartbeat();
+    testLoadStopsAtLength();
+    testUnload();
+    testStopAndStall();
+    testRefusalsAndSelect();
+    testOffline();
+    testMixed();
+    printf("bmcu: %d checks, %d failed\n", checks, failures);
+    return failures ? 1 : 0;
+}

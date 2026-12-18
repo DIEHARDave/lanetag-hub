@@ -21,6 +21,9 @@ public:
     virtual UnitType type() const = 0;
     // Same contract as UnitBus::transact for one unit.
     virtual bool command(const std::string& cmd, std::string& reply) = 0;
+    // Background work between commands (a BMCU's heartbeat and running
+    // move); called often while the host links are idle.
+    virtual void poll() {}
 };
 
 // An IFS unit: unit `index` of an IFS bus, commands passed through.
@@ -43,6 +46,11 @@ public:
     MixedBus() {}
     void set(int unit, UnitDriver* driver) {
         if (unit >= 0 && unit < MAX_UNITS) units_[unit] = driver;
+    }
+    // Each unit's background work (UnitDriver::poll).
+    void poll() {
+        for (UnitDriver* d : units_)
+            if (d) d->poll();
     }
     UnitDriver* unit(int unit) const {
         return unit >= 0 && unit < MAX_UNITS ? units_[unit] : nullptr;
