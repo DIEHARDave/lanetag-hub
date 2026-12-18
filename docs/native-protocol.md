@@ -216,7 +216,8 @@ fail safe without the host:
 ## Errors
 
 `err code=` words: `syntax`, `crc`, `unknown_verb`, `bad_arg`,
-`no_lane`, `no_dev`, `busy` (lane already moving), `cap` (the lane can't
+`no_lane`, `no_dev`, `busy` (lane already moving), `empty` (no filament
+in the lane), `cap` (the lane can't
 do it), `pin`, `unit_offline`, `interlock`, `estop`, `watchdog`.
 Faults (`@FAULT`): `stall`, `timeout`, `sensor` (an `until` sensor never
 tripped), `unit_offline`, `jam` (a jam rule), `watchdog`, `overtemp`.

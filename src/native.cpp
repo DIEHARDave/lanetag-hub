@@ -412,6 +412,12 @@ std::string Native::doMove(const native::Request& r, uint32_t now) {
             return err(r.seq, "busy", fmt("unit %d is moving lane %d", u + 1,
                                           u * UNIT_CHANNELS + c + 1));
 
+    // A lane without filament can't feed or pull (an IFS refuses too, but
+    // a BMCU just stays silent): say so instead of "unit offline".
+    LaneView lv = lane(int(n));
+    if (lv.known && !lv.present)
+        return err(r.seq, "empty", fmt("no filament in lane %ld", n));
+
     long mm = lround(std::fabs(d));
     std::string rep = mux_.handle(fmt("%s C%ld L%ld", d > 0 ? "F10" : "F11", n, mm));
     if (rep.find("feeding") == std::string::npos && rep.find("exiting") == std::string::npos) {

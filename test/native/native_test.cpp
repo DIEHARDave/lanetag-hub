@@ -38,7 +38,7 @@ std::string join(const std::vector<std::string>& v) {
 // An IFS unit with the replies the native layer relies on.
 struct Unit {
     bool online = true;
-    int state = 5, silk = 0b0101;
+    int state = 5, silk = 0b1111;
     std::vector<std::string> log;
     std::string handle(const std::string& cmd) {
         log.push_back(cmd);
@@ -141,6 +141,7 @@ void testSession() {
 
 void testInfo() {
     Rig g;
+    g.bus.units[0].silk = 0b0101;
     g.idle(600);
     g.ask("!1 HELLO");
     std::string i = g.ask("!2 INFO");
@@ -184,6 +185,10 @@ void testMove() {
     ev = g.idle(100);
     check(has(ev, "@MOVE lane=2 id=2 state=done why=stop"), "stop ends the move", ev);
     check(has(g.ask("!9 MOVE lane=1 d=0"), "err code=bad_arg"), "d=0 refused");
+    g.bus.units[0].silk = 0b1011;       // lane 3 empty
+    g.idle(600);
+    g.ask("!13 PING");
+    check(has(g.ask("!12 MOVE lane=3 d=10"), "!12 err code=empty"), "empty lane refused");
     check(has(g.ask("!10 MOVE lane=1 d=10 until=x:1"), "err code=cap"), "until not built yet");
     g.bus.units[1].online = false;
     check(has(g.ask("!11 MOVE lane=5 d=10"), "err code=unit_offline"), "offline unit");
