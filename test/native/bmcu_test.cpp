@@ -44,6 +44,7 @@ struct FakeBmcu : BambuLink {
     float pullMm = 95, pulled = 0;      // the firmware's pull-back length
     float wall = 1e9f;                  // meters: a feed stops here (the gears)
     float extruder = 0;                 // mm/s the extruder pulls the strand
+    bool gripped = false;               // the gears have bitten the strand
     int beforeAsks = 0;
     uint8_t seq = 0;
     int heartbeats = 0, versionAsks = 0, motionAsks = 0, pullAsks = 0;
@@ -62,7 +63,11 @@ struct FakeBmcu : BambuLink {
                 continue;
             }
             for (int c = 0; c < 4; c++) {
-                if (motion[c] == USE && extruder > 0) {  // assist follows the pull
+                if ((motion[c] == USE || motion[c] == BEFORE) && extruder > 0) {
+                    // the gears bite only a tip pressed against them; then
+                    // the assist follows their pull
+                    if (!gripped && meters[c] < wall - 0.0005f) continue;
+                    gripped = true;
                     float d = extruder * 0.010f / 1000.f;
                     meters[c] += d;
                     wall += d;
@@ -180,6 +185,8 @@ struct FakeBmcu : BambuLink {
             // from a feed only after 15 s (the firmware's wait): "before
             // use" first
             current = ch;
+            if (motion[ch] == BEFORE && !gripped)
+                meters[ch] -= 0.003f;   // "in use" relaxes the load pressure (bench)
             if (motion[ch] == IDLE || motion[ch] == BEFORE || motion[ch] == HOLD)
                 motion[ch] = USE;
         } else if (ch < 4 && st == 0x07 && fl == 0x00) {
@@ -352,13 +359,18 @@ void testArriveAndAssist() {
     check(ffsState(st) == 5, "a feed that met the gears ends ready, not faulted", st);
     check(st.find("stall_state: 0") != std::string::npos, "no stall bit", st);
     check(f.beforeAsks >= 1, "\"before use\" sent after the feed");
-    check(f.motion[0] == FakeBmcu::USE && u.assisting() == 1, "channel 1 assists");
+    check(f.motion[0] == FakeBmcu::BEFORE && u.assisting() == 1 && u.assistLoading(),
+          "channel 1: load assist, the tip kept against the gears");
     float at = f.meters[0];
     f.extruder = 25;                            // the extruder pulls 25 mm/s
     run(f, u, 1000);
     f.extruder = 0;
-    check(f.meters[0] - at > 0.020f, "the strand follows the extruder's pull");
-    check(u.assisting() == 1, "still assisting after a second of polls");
+    check(f.meters[0] - at > 0.020f, "the gears bite and the strand follows their pull");
+    check(u.assisting() == 1 && f.motion[0] == FakeBmcu::BEFORE,
+          "still the load assist after a second of polls");
+    // the release after the load: print assist
+    ask(u, "F39 C1");
+    check(f.motion[0] == FakeBmcu::USE && !u.assistLoading(), "F39 C1: print assist");
 
     // STOP leaves assist (the BMCU ignores the plain stop then): held, no fault
     check(ask(u, "F112") == "F112 ok. yes.", "F112 while assisting");
@@ -369,6 +381,8 @@ void testArriveAndAssist() {
     check(u.assisting() == 0, "F39 of another channel: no assist");
     ask(u, "F39 C1");
     check(f.motion[0] == FakeBmcu::USE && u.assisting() == 1, "F39 C1: assists again");
+    run(f, u, 1000);
+    check(f.motion[0] == FakeBmcu::USE, "the print assist is kept up");
 
     // A pull from assist works and ends the hold
     ask(u, "F11 C1 L50");

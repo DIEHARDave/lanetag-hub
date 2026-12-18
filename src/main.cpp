@@ -510,10 +510,11 @@ std::string bmcuStatus() {
         const BmcuUnit& m = *static_cast<BmcuUnit*>(bmcuUnits[u]);
         const bmcu::Version& v = m.version();
         snprintf(b, sizeof b, " [unit %d: online %d role %d version %u.%u.%u.%u %s "
-                 "filament 0x%x use %u assist %d distance_mm %ld state %d]", u + 1, m.online(), m.roleSet(),
+                 "filament 0x%x use %u assist %d%s distance_mm %ld state %d]", u + 1, m.online(), m.roleSet(),
                  v.number[3], v.number[2], v.number[1], v.number[0],
                  v.name.empty() ? "-" : v.name.c_str(), m.present(), m.use(),
-                 m.assisting(), long(m.meters() * 1000), m.state());
+                 m.assisting(), m.assisting() ? (m.assistLoading() ? " load" : " print") : "",
+                 long(m.meters() * 1000), m.state());
         out += b;
     }
     if (out != "Z92 ok.") {

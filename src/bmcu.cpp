@@ -151,20 +151,18 @@ void BmcuUnit::poll() {
         link_.exchange(index_, bmcu::heartbeat(), nullptr);
         lastBeat_ = now;
         beatYet_ = true;
-        if (move_ == IDLE && assist_ == A_ON) {
-            // Keep the channel in use, as a printer does while printing.
-            send(bmcu::ST_USE, bmcu::MO_USE, uint8_t(assistCh_ - 1));
+        if (move_ == IDLE && assist_ != A_OFF) {
+            // Repeat the assist, as a printer does while it loads or prints
+            // (and a request the BMCU missed goes out again).
+            assistSent_ = assist_ == A_LOAD
+                ? send(bmcu::ST_PREPULL, bmcu::MO_BEFORE_USE, uint8_t(assistCh_ - 1))
+                : send(bmcu::ST_USE, bmcu::MO_USE, uint8_t(assistCh_ - 1));
         } else if (move_ == IDLE && assist_ == A_OFF) {
             query(selected_ ? uint8_t(selected_ - 1) : 0);
             // Never let a motor run that the hub did not start (a BMCU that
             // lost its role and came back, a stop that did not take).
             if (online_ && use_ == bmcu::USE_MOVING) stop(state_);
         }
-    }
-    if (move_ == IDLE && assist_ == A_ASKED && now - assistAt_ >= STAGE_MS) {
-        // "before use" went out a poll ago: now "in use"
-        if (send(bmcu::ST_USE, bmcu::MO_USE, uint8_t(assistCh_ - 1))) assist_ = A_ON;
-        assistAt_ = now;
     }
     if (move_ == IDLE || now - lastMovePoll_ < MOVE_POLL_MS) return;
     lastMovePoll_ = now;
@@ -233,7 +231,8 @@ void BmcuUnit::poll() {
     } else if (now - lastProgress_ > ARRIVE_MS) {
         // The BMCU stops feeding when its outlet feels pressure: the strand
         // met something (the extruder's gears, on a load). Not a stall: the
-        // move is over, and the channel assists so the extruder can pull.
+        // move is over, and the channel holds the strand into the gears
+        // and pushes as the extruder pulls it on (the load assist).
         total_[moveCh_ - 1] += moved;
         arrive();
     }
@@ -243,21 +242,17 @@ void BmcuUnit::arrive() {
     move_ = IDLE;
     state_ = STATE_READY;
     heldCh_ = assistCh_ = moveCh_;
-    send(bmcu::ST_PREPULL, bmcu::MO_BEFORE_USE, uint8_t(moveCh_ - 1));
-    assist_ = A_ASKED;
-    assistAt_ = link_.nowMs();
+    assist_ = A_LOAD;
+    assistSent_ = send(bmcu::ST_PREPULL, bmcu::MO_BEFORE_USE, uint8_t(moveCh_ - 1));
 }
 
+// On: the print assist (a release after the load). Off: "stop in use".
 void BmcuUnit::assist(bool on) {
     if (on) {
-        if (!heldCh_ || assist_ != A_OFF) return;
+        if (!heldCh_ || assist_ == A_ON) return;
         assistCh_ = heldCh_;
-        if (send(bmcu::ST_USE, bmcu::MO_USE, uint8_t(assistCh_ - 1))) {
-            assist_ = A_ON;
-        } else {
-            assist_ = A_ASKED;      // again at the next poll
-            assistAt_ = link_.nowMs();
-        }
+        assist_ = A_ON;             // repeated at each beat if not answered
+        assistSent_ = send(bmcu::ST_USE, bmcu::MO_USE, uint8_t(assistCh_ - 1));
         return;
     }
     if (assist_ == A_OFF) return;

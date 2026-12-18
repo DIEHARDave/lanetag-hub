@@ -120,10 +120,11 @@ before it, low byte first. Packets from the printer: short ones flagged
 |---|---|
 | `F13` status | the hub's own state per channel (feeding, pulling, idle) and the reply's filament bits → `silk_state`; `FFS_state` uses the IFS per-channel load/unload codes |
 | `F24 C` select | remembered (each channel has its own motor) |
-| `F10 C L` load | feed on c, poll every ~50 ms, stop once the distance moved L mm |
+| `F10 C L` load | feed on c, poll every ~50 ms, stop once the distance moved L mm; a feed that stops short on pressure (no progress for 1.5 s) has met something: it ends ready and the channel goes into the load assist |
 | `F11 C L` unload | in use, pre-pull, pull (a poll apart), repeated until L mm, then stop; ends early if a cycle moves under 10 mm (strand out of the BMCU) |
-| `F39 C` release | stop |
-| `F112` stop | stop |
+| `F39 C` release | the channel whose feed met something: print assist; else stop |
+| `F18` release all | the same, for the held channel |
+| `F112` stop | stop; an assisting channel goes to "stop in use" (holds) |
 | `F22` / `F23` | filament bits from the reply |
 | `F21` | mm moved per channel |
 | `F15`, `F42`, `F43`, F4x/F5x/F6x driver registers | `ok` with neutral values (DC motors, no TMC) |
@@ -131,10 +132,42 @@ before it, low byte first. Packets from the printer: short ones flagged
 Safety: a stop counts only when the reply's use flag is idle; otherwise the
 hub asks for the role again and stops once more, else the channel faults.
 A motor running that the hub did not start is stopped at the next status
-poll. A move with no distance progress for 3 s is a stall (fault).
+poll. A pull with no distance progress for 3 s is a stall (fault). A feed
+with no progress has met something (see the modes below), not a stall.
 
 Bench diagnostics over USB: `Z92` (state, use flag, bus counters), `Z93`
 (the last raw reply), `Z94` (send one raw packet; see `docs/protocol.md`).
+
+### How a BMCU channel moves (firmware modes)
+
+Read from jarczakpawel's V10.5 source and seen on the T1 (2026-12-18). The
+BMCU drives each channel from the outlet's pressure sensor (a slider, 0-100 %;
+high = the strand pushed against something, low = pulled):
+
+| Request | Firmware mode | What the motor does | Light |
+|---|---|---|---|
+| `03 00 c` | send_out | feeds at 60 mm/s until the pressure reaches 75-88 % (build), then holds that pressure; cuts out at 90-97 %; at most 10 m | green |
+| `09 7F c` | before use | holds the strand pressed in (75-95 %) and pushes as the extruder pulls: **the load** | yellow |
+| `07 7F c` | in use | keeps the pressure neutral (52-54 %), feeding when pulled, backing off when pushed: **printing**. A pull that drops the pressure under 40 % latches a jam (motor off, red) until the next feed | blue |
+| `07 00 c` | stop in use | motor off | red |
+| `09 3F c`, then type-03 pull | before pull-back, pull back | pull back the firmware's own length (95-500 mm, a build option) | purple |
+| `00 00 FF` | idle | ignored while a channel is before/in/stop in use | |
+
+The gearbox does not back-drive: a channel that is not assisting locks the
+strand, and an extruder can't pull it. So the order matters, as on a Bambu
+printer:
+
+1. **Feed** until the strand meets the extruder's gears (pressure stop).
+2. **Before use** while the extruder pulls the strand in (on the T1 the
+   switch sits past the gears).
+3. **In use** once loaded, while printing. Never during the load: from
+   "before use" it relaxes the pressure and backed the strand ~3 mm off the
+   gears on the T1, before they had bitten; the load then failed.
+4. **Pull back** to unload (from in use, through use and pre-pull).
+
+"In use" straight from a feed takes the firmware 15 s; "before use" first
+avoids that. Both assists feed with nothing holding the strand, so the hub
+only assists a channel whose feed stopped against something.
 
 ### Bench results (BMCU370C, V10.5)
 
@@ -147,8 +180,9 @@ Bench diagnostics over USB: `Z92` (state, use flag, bus counters), `Z93`
 
 ### Open questions
 
-1. A feed with the final driver (`F10`), and how far the motor runs on
-   after the stop.
+1. A full load and unload on the T1 with the load assist (the first try
+   used "in use" on arrival and failed, see above). How far the motor runs
+   on after a stop.
 2. Other firmware builds (krrr/BMCU370 stock, BMCU370x): krrr's firmware
    reads as taking the same AMS role requests; not tested.
 3. Behind a printer: the host's IFS driver loading through a BMCU channel.
