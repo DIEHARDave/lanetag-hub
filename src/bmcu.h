@@ -147,6 +147,7 @@ private:
     bool beatYet_ = false;
     bmcu::Version version_;
     uint8_t present_ = 0, use_ = 0;
+    uint8_t useCh_ = 0xFF;          // the channel the last reply is about
     int selected_ = 0;          // 1-4, 0 = none (F24)
     int state_ = 5;             // FFS_state as an IFS reports it
     uint8_t stall_ = 0;

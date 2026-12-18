@@ -135,6 +135,7 @@ bool BmcuUnit::send(uint8_t status, uint8_t flags, uint8_t channel) {
     online_ = true;
     present_ = m.present;
     use_ = m.use;
+    useCh_ = m.channel;
     if (m.channel < 4) lastM_ = m.meters;
     return true;
 }
@@ -282,10 +283,16 @@ bool BmcuUnit::stopConfirmed() {
             bambu::Packet reply;
             link_.exchange(index_, bmcu::versionRequest(seq_++), &reply);
         }
-        // A held channel stays "in use" (the BMCU ignores this stop then):
-        // stopped is anything but moving.
-        if (send(bmcu::ST_STOP, 0x00, bmcu::NO_CHANNEL)
-                && (use_ == bmcu::USE_IDLE || (heldCh_ && use_ != bmcu::USE_MOVING)))
+        if (!send(bmcu::ST_STOP, 0x00, bmcu::NO_CHANNEL)) continue;
+        if (use_ == bmcu::USE_IDLE) return true;
+        if (use_ == bmcu::USE_MOVING) continue;
+        // "In use": the BMCU ignores a stop then. A channel the hub holds is
+        // already off (assist(false) above). One the hub does not know of
+        // (left over from before a hub reset) gets "stop in use": motor
+        // off, strand held.
+        if (heldCh_) return true;
+        if (useCh_ < 4 && send(bmcu::ST_USE, bmcu::MO_UNASSIST, useCh_)
+                && use_ != bmcu::USE_MOVING)
             return true;
     }
     return false;

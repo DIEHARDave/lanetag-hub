@@ -517,7 +517,30 @@ void testMissedReplies() {
     check(f.motion[0] == FakeBmcu::IDLE, "the motor it kept running is stopped");
 }
 
+// The hub restarts while the BMCU still has a channel "in use" (held after a
+// load, or assisting): a stop puts it in "stop in use" and is no fault; a
+// feed afterwards works.
+void testStopAfterHubReset() {
+    for (int was = 0; was < 2; was++) {
+        FakeBmcu f;
+        BmcuUnit u(f, 0);
+        run(f, u, 300);
+        f.current = 0;
+        f.motion[0] = was ? FakeBmcu::USE : FakeBmcu::HOLD;
+        run(f, u, 600);
+        std::string r = ask(u, "F112");
+        check(r == "F112 ok. yes.", "stop with a leftover channel in use", r);
+        check(f.motion[0] == FakeBmcu::HOLD, "leftover channel: stop in use");
+        check(ffsState(ask(u, "F13")) == 5, "leftover channel: still ready");
+        r = ask(u, "F10 C1 L20");
+        check(r.find("not ready") == std::string::npos, "feed after", r);
+        run(f, u, 2000);
+        check(f.meters[0] * 1000.f > 15.f, "fed after the reset");
+    }
+}
+
 int main() {
+    testStopAfterHubReset();
     testPackets();
     testRoleAndHeartbeat();
     testLoadStopsAtLength();
