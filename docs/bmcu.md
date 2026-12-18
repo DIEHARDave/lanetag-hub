@@ -57,30 +57,74 @@ offline after about 1 s without one). Long commands seen: `0x0103`
 version, `0x0211` read filament info, `0x0218` set filament info, `0x021A`
 online, `0x0402` serial number.
 
+### What a stock BMCU needs from its "printer" (hub as bus master)
+
+Read from the BMCU-C 370 firmware (krrr/BMCU370, GPL-2.0, read for facts,
+no code taken). The hub stands in for the Bambu printer; the BMCU keeps its
+stock firmware ("emulation mode": nothing to flash, it still works with a
+Bambu printer afterwards).
+
+- **Packets from the printer:** short ones have `0xC5` as byte 1 and the
+  type in byte 4; long ones have `0x05` as byte 1. Replies are short packets
+  with byte 1 `0xC0 | (seq << 3)`, seq 0-7 counting up per reply.
+- **Role first.** A BMCU starts with no role and ignores motion requests
+  until a long packet addressed to it arrives: target `0x0700` makes it an
+  AMS, `0x1200` an AMS lite. The hub uses AMS lite and opens with a long
+  `0x0103` (version) request to `0x1200`.
+- **Heartbeat.** Short type `0x20`, no reply. Without one for 1 s the BMCU
+  counts as offline (red light). The hub sends it every ~300 ms.
+- **Unit letter.** This firmware always answers as AMS **A** (`AMS_num` 0;
+  byte 5 of a motion request must be 0, or it stays silent). Two stock
+  BMCUs can't share a bus, so each gets its own transceiver enable line,
+  as IFS units do, and only one is switched in at a time.
+- **Motion request** (short type `0x04`): byte 5 AMS number, byte 6 status
+  flags, byte 7 motion flags, byte 9 channel (0-3, or `0xFF` for none). AMS
+  lite meanings:
+
+  | Flags (6, 7) | Channel | BMCU |
+  |---|---|---|
+  | `03 BF` | c | **feed**: channel c becomes the current one, its motor runs forward until told otherwise |
+  | `03 3F` | c | **pull back**: the motor runs backwards (until told otherwise, or the strand leaves the BMCU) |
+  | `07 00` | c | in use: slow feed for 1.5 s, then hold with pressure control while the printer pulls |
+  | `01 xx` | `0xFF` | **stop**: every channel idle (not while "in use") |
+
+  Only the current channel moves; the others idle.
+- **Motion reply:** byte 9 channels with filament (bit c), byte 12 the
+  channel asked about, then from byte 17: AMS number, 0, use flag, channel,
+  **distance** (float32, meters, negated in the AMS lite role), pressure
+  (uint16). The distance comes from each channel's AS5600 wheel: the hub
+  measures lengths with it.
+- **Speed is fixed** by the BMCU (no speed field); `S` of `F10`/`F11` is
+  ignored.
+- Bus: 1,250,000 baud 8E1, RS-485 half duplex (the firmware's UART).
+
 ### IFS commands on a BMCU (driver design)
 
 | IFS command | BMCU |
 |---|---|
-| `F13` status | `0x04` motion status: online channels mask → `silk_state`, motion state → `FFS_state` (channel moves map onto the IFS load/unload states) |
+| `F13` status | from the hub's own state per channel (feeding, pulling, idle) and the reply's filament bits → `silk_state`; `FFS_state` uses the IFS per-channel load/unload codes |
 | `F24 C` select | remembered (each channel has its own motor) |
-| `F10 C L S` load | motion set "send out" on the channel, for L mm |
-| `F11 C L S` unload | motion set "pull back" |
-| `F39 C` release | short pull back |
-| `F112` stop | motion set idle |
-| `F22` / `F23` | inserted-channel flags from presence switches |
-| `F21` | silk counters from the status reply where they exist, else zeros |
-| `F42`, `F43`, F4x/F5x/F6x driver registers | `ok` with neutral values (DC motors, no TMC) |
+| `F10 C L S` load | `03 BF` on c, then poll; `stop` once the distance moved L mm (or on `F112`) |
+| `F11 C L S` unload | `03 3F` on c, then `stop` after L mm |
+| `F39 C` release | `stop` |
+| `F112` stop | `stop` |
+| `F22` / `F23` | filament bits from the reply |
+| `F21` | per-channel distance counters, else zeros |
+| `F15`, `F42`, `F43`, F4x/F5x/F6x driver registers | `ok` with neutral values (DC motors, no TMC) |
 
-Plus a heartbeat (`0x20`) about every 500 ms on the bus.
+Polling: while a move runs the hub sends a motion request every ~50 ms
+(distance check), otherwise one every ~300 ms with the heartbeat.
 
-### Open questions (need a BMCU, or a capture from a Bambu printer)
+### Open questions (need the BMCU on the bench)
 
-1. Payloads the **printer** sends for `0x03`/`0x04` (only BMCU replies
-   are known in detail), and how a move length is given.
-2. Poll interval and reply deadline; turnaround time after DE drops.
+1. Which firmware the BMCU runs: the facts above are from krrr/BMCU370;
+   other builds (BMCU370x, vendor builds) may differ, e.g. a settable AMS
+   number. The version reply (`0x0103`) should say.
+2. Reply deadline and turnaround time after the hub drops DE; how far the
+   motor runs on after `stop` (so loads can stop early by that much).
 3. 4-pin connector pinout (24 V, GND, A, B order) and A/B polarity.
-4. Whether a BMCU needs the long `0x021A` online exchange before it
-   answers short packets, and how AMS numbers are assigned on a shared bus.
+4. Whether the distance counter resets per move or only on a channel
+   change (the hub works with differences either way).
 
 Sources: [Bambu-Research-Group/Bambu-Bus](https://github.com/Bambu-Research-Group/Bambu-Bus)
 (protocol notes), BMCU370t / BMCU370x firmware (behavior read for facts;
