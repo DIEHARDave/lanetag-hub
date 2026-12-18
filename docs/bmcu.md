@@ -14,12 +14,11 @@ behind one IFS-style link.
 
 ## Build and wire (XIAO SAMD21)
 
-Set the unit types in `src/board.h` or as a build flag, e.g. two IFS units
-and a BMCU (channels 9-12):
+Set the unit types with one build flag per unit, e.g. two IFS units and a
+BMCU (channels 9-12), which is the `xiao-samd21-bmcu` environment:
 
 ```
-#define UNITS 3
-#define UNIT_TYPES {UNIT_IFS, UNIT_IFS, UNIT_BMCU_BAMBU, UNIT_IFS}
+-DUNITS=3 -DUNIT_TYPE_3=UNIT_BMCU_BAMBU
 ```
 
 | BMCU bus | XIAO SAMD21 |
@@ -34,7 +33,7 @@ and a BMCU (channels 9-12):
 
 ## Unit types
 
-`UNIT_TYPES` in `src/board.h`, one per unit in channel order:
+`UNIT_TYPE_1` to `UNIT_TYPE_4` (build flags, `src/board.h`), one per unit in channel order:
 
 | Type | Unit | Link |
 |---|---|---|

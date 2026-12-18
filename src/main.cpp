@@ -245,6 +245,7 @@ void setupUnits() {
 // line buffer, and a reply goes only to the link the command came from.
 std::string linkStats();
 std::string traceDump();
+std::string bmcuStatus();
 
 // `cmd` with any whitespace around or inside it.
 bool isCmd(const std::string& s, const char* cmd) {
@@ -309,6 +310,7 @@ private:
         // IFS Jacker style peripherals); Mux handles the rest.
         std::string text = isCmd(line_, "Z90")   ? linkStats()
                            : isCmd(line_, "Z91") ? traceDump()
+                           : isCmd(line_, "Z92") ? bmcuStatus()
                                                  : mux_.handle(line_);
         Trace& tr = trace[traced++ % TRACE];
         tr.at = t0;
@@ -368,6 +370,29 @@ std::string linkStats() {
 #else
     return "Z90 ok. no uart link";
 #endif
+}
+
+// Z92: each BMCU unit as the hub sees it: online, AMS lite role, version
+// reply (number and name), filament bits, last distance counter in mm (as
+// the BMCU sends it: negated in the AMS lite role), FFS_state.
+std::string bmcuStatus() {
+    std::string out = "Z92 ok.";
+#if HAS_BAMBU_BUS
+    char b[160];
+    for (int u = 0; u < UNITS; u++) {
+        if (unitTypes[u] != UNIT_BMCU_BAMBU || !bmcuUnits[u]) continue;
+        const BmcuUnit& m = *static_cast<BmcuUnit*>(bmcuUnits[u]);
+        const bmcu::Version& v = m.version();
+        snprintf(b, sizeof b, " [unit %d: online %d role %d version %u.%u.%u.%u %s "
+                 "filament 0x%x distance_mm %ld state %d]", u + 1, m.online(), m.roleSet(),
+                 v.number[3], v.number[2], v.number[1], v.number[0],
+                 v.name.empty() ? "-" : v.name.c_str(), m.present(),
+                 long(m.meters() * 1000), m.state());
+        out += b;
+    }
+#endif
+    if (out == "Z92 ok.") out += " no BMCU units";
+    return out;
 }
 
 // Z91: the UART link's last exchanges: ms since the previous one, command,

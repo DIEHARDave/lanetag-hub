@@ -101,10 +101,24 @@
 #endif
 #endif
 #ifndef UNIT_TYPES
-// Type of unit 0, 1, ... in channel order (src/units.h): UNIT_IFS, or
+// Type of unit 1, 2, 3, 4 in channel order (src/units.h): UNIT_IFS, or
 // UNIT_BMCU_BAMBU (a BMCU on stock firmware, boards with HAS_BAMBU_BUS).
-// Unit u's transceiver uses IFS_EN_PINS[u], whatever its type.
-#define UNIT_TYPES {UNIT_IFS, UNIT_IFS, UNIT_IFS, UNIT_IFS}
+// One flag per unit, as a list in a build flag gets cut at its commas:
+// -DUNIT_TYPE_3=UNIT_BMCU_BAMBU. Unit n's transceiver uses EN pin n of
+// IFS_EN_PINS, whatever its type.
+#ifndef UNIT_TYPE_1
+#define UNIT_TYPE_1 UNIT_IFS
+#endif
+#ifndef UNIT_TYPE_2
+#define UNIT_TYPE_2 UNIT_IFS
+#endif
+#ifndef UNIT_TYPE_3
+#define UNIT_TYPE_3 UNIT_IFS
+#endif
+#ifndef UNIT_TYPE_4
+#define UNIT_TYPE_4 UNIT_IFS
+#endif
+#define UNIT_TYPES {UNIT_TYPE_1, UNIT_TYPE_2, UNIT_TYPE_3, UNIT_TYPE_4}
 #endif
 #ifndef IFS_BAUD
 #define IFS_BAUD 115200         // IFS link: 115200 8N1

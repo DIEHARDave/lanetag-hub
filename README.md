@@ -78,7 +78,7 @@ pio run -e rp2040-zero -t upload     # or xiao-rp2350, xiao-samd21, esp32-c3, es
 ```
 
 Settings are build flags for now (see `src/board.h`): `UNITS` (1-4,
-default 2), `UNIT_TYPES`, `HOST_LINK` (default: USB and IFS port both), pins.
+default 2), `UNIT_TYPE_1`-`UNIT_TYPE_4` (`UNIT_IFS`, or `UNIT_BMCU_BAMBU` for a BMCU on stock firmware: docs/bmcu.md), `HOST_LINK` (default: USB and IFS port both), pins.
 
 Wiring and parts: [docs/wiring.md](docs/wiring.md).
 

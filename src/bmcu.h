@@ -72,7 +72,11 @@ public:
     static constexpr float STOP_EARLY_MM = 0;   // run-on after stop (bench)
 
     bool online() const { return online_; }
+    bool roleSet() const { return roleSet_; }
     const bmcu::Version& version() const { return version_; }
+    uint8_t present() const { return present_; }
+    float meters() const { return lastM_; }    // last distance counter read
+    int state() const { return state_; }
 
 private:
     enum Move { IDLE, FEED, PULL };

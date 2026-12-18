@@ -39,6 +39,7 @@ local channel `(c − 1) % 4 + 1`.
 | `Z2` | — | `Z2 ok. software: "LaneTag Hub" version: "<v>" ifs_count: <n> channel_count: <4n> units_present: <count> units_mask: <bitmask>` (bit u = unit u answered its last command) |
 | `Z90` | — | board diagnostics: `Z90 ok. uart_rx_bytes: <n> lines: <n> replies: <n> no_reply: <n> last: <hex>`, the UART/RS-485 printer link's counters and last bytes received |
 | `Z91` | — | board diagnostics: the UART link's last 16 exchanges, `[+<ms since previous> <command> <ms until the reply was out> <reply length>]` |
+| `Z92` | — | board diagnostics: each BMCU unit, `[unit <n>: online <0/1> role <0/1> version <a.b.c.d> <name> filament 0x<bits> distance_mm <n> state <FFS_state>]` |
 | other `Z` | — | no reply (`Z3`-`Z6` are kept free for IFS Jacker style peripherals) |
 
 `Z` commands never reach a unit (a stock IFS ignores them anyway).
