@@ -16,9 +16,10 @@ RP2040, RP2350, SAMD21 and ESP32 boards.
   Just one IFS and one VDS on an AD5X? A USB to RS-485 adapter is simpler,
   see ff-vds's [AD5X: IFS and VDS
   together](https://github.com/DIEHARDave/ff-vds#ad5x-ifs-and-vds-together).
-- **BMCU** (planned): BMCU units as extra channels next to the IFS units,
-  first on their stock Bambu-bus firmware, later on BMCU-Klipper firmware.
-  Unit types `UNIT_IFS`, `UNIT_BMCU_BAMBU`, `UNIT_BMCU_KLIPPER`; see
+- **BMCU** (experimental, XIAO SAMD21): a BMCU as a unit next to IFS
+  units, on its own Bambu-bus firmware (nothing flashed), wired like an
+  IFS unit. Bench-tested with a BMCU370C (pull-back to length, confirmed
+  stops); not yet behind a printer. BMCU-Klipper firmware later. See
   [docs/bmcu.md](docs/bmcu.md).
 
 > **Status: early development.** The multiplexer core passes its native
