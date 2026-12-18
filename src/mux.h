@@ -22,6 +22,12 @@ public:
     // end, inner "\r\n" kept), or false if the unit said nothing in time.
     virtual bool transact(int unit, const std::string& cmd,
                           std::string& reply) = 0;
+    // A lane's live position in mm (`local` 1-4 on `unit`), if the unit
+    // measures one (a BMCU's distance counter); false if not known.
+    virtual bool lanePos(int unit, int local, float& mm) {
+        (void)unit; (void)local; (void)mm;
+        return false;
+    }
 };
 
 class Mux {

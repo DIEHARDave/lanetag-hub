@@ -361,11 +361,15 @@ void testArriveAndAssist() {
     check(f.beforeAsks >= 1, "\"before use\" sent after the feed");
     check(f.motion[0] == FakeBmcu::BEFORE && u.assisting() == 1 && u.assistLoading(),
           "channel 1: load assist, the tip kept against the gears");
-    float at = f.meters[0];
+    float at = f.meters[0], posAt = 0, posNow = 0;
+    check(u.lanePos(1, posAt) && !u.lanePos(2, posNow), "position of the assisted channel only");
     f.extruder = 25;                            // the extruder pulls 25 mm/s
     run(f, u, 1000);
     f.extruder = 0;
     check(f.meters[0] - at > 0.020f, "the gears bite and the strand follows their pull");
+    run(f, u, 600);                             // a beat reads the counter
+    check(u.lanePos(1, posNow) && posNow - posAt > 20.f,
+          "the lane position follows the extruder's pull");
     check(u.assisting() == 1 && f.motion[0] == FakeBmcu::BEFORE,
           "still the load assist after a second of polls");
     // the release after the load: print assist

@@ -114,6 +114,14 @@ public:
     uint8_t present() const { return present_; }
     float meters() const { return lastM_; }    // last distance counter read
     uint8_t use() const { return use_; }       // last reply's use flag
+    // The distance counter (mm) of the channel the BMCU last reported on
+    // (the one moving or in use): it follows the strand, also while the
+    // extruder pulls it in a load assist.
+    bool lanePos(int local, float& mm) const override {
+        if (!online_ || useCh_ != local - 1) return false;
+        mm = lastM_ * 1000.f;
+        return true;
+    }
     int state() const { return state_; }
     // The assisting channel (1-4, 0 none) and whether it is the load
     // assist (09 7F) or the print assist (07 7F)

@@ -9,8 +9,10 @@
 > as `F10`/`F11`; a move ends when the unit's status leaves feed/pull, on a
 > unit fault, a stop or its timeout. Not built yet (answer `err code=cap`):
 > `until=`, `LED`, `ASSIST`, `CLAMP`, devices (`DEV`, `SET`,
-> `READ`, `RULE`, `ESTOP`, `LANE`, `SAVE`), live `pos`. The Klipper side is
-> not written.
+> `READ`, `RULE`, `ESTOP`, `LANE`, `SAVE`). Live `pos` on `@LANE`: BMCU
+> lanes only (its distance counter, for the channel it is moving or
+> holding; it follows the strand while the extruder pulls it in a load
+> assist), not on the change events. The Klipper side: lanetag_hub.py.
 
 ## Why a second language
 

@@ -82,6 +82,13 @@ struct Bus : UnitBus {
         reply = units[u].handle(cmd);
         return !reply.empty();
     }
+    int posLane = 0;            // unit*4 + local with a position, 0 = none
+    float pos = 0;
+    bool lanePos(int unit, int local, float& mm) override {
+        if (unit * 4 + local != posLane) return false;
+        mm = pos;
+        return true;
+    }
 };
 
 struct Rig {
@@ -167,6 +174,13 @@ void testInfo() {
     check(has(s, "@LANE n=1 unit=1 state=idle present=1") && has(s, "@LANE n=2 unit=1 state=idle present=0"),
           "STATUS lanes from F13 bits", s);
     check(has(g.ask("!4 STATUS lane=9"), "err code=no_lane"), "no lane 9");
+    check(!has(s, "pos="), "no pos without a measuring unit", s);
+    g.bus.posLane = 5;
+    g.bus.pos = 3258.04f;
+    check(has(g.ask("!5 STATUS lane=5"), "@LANE n=5 unit=2 state=idle present=1 move=0 pos=3258.0"),
+          "a measuring unit's lane: pos", g.ask("!6 STATUS lane=5"));
+    g.bus.pos = -0.36f;
+    check(has(g.ask("!7 STATUS lane=5"), " pos=-0.4"), "negative pos", g.ask("!8 STATUS lane=5"));
 }
 
 void testMove() {

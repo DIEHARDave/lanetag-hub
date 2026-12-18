@@ -25,6 +25,11 @@ public:
     // Background work between commands (a BMCU's heartbeat and running
     // move); called often while the host links are idle.
     virtual void poll() {}
+    // See UnitBus::lanePos.
+    virtual bool lanePos(int local, float& mm) const {
+        (void)local; (void)mm;
+        return false;
+    }
 };
 
 // An IFS unit: unit `index` of an IFS bus, commands passed through.
@@ -60,6 +65,10 @@ public:
                   std::string& reply) override {
         UnitDriver* d = this->unit(unit);
         return d && d->command(cmd, reply);
+    }
+    bool lanePos(int unit, int local, float& mm) override {
+        UnitDriver* d = this->unit(unit);
+        return d && d->lanePos(local, mm);
     }
 
 private:

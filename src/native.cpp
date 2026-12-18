@@ -226,9 +226,16 @@ Native::LaneView Native::lane(int n) const {
 std::string Native::laneLine(int n) const {
     LaneView v = lane(n);
     const Move& m = moves_[n - 1];
-    return event(fmt("LANE n=%d unit=%d state=%s present=%d move=%lu", n,
-                     (n - 1) / UNIT_CHANNELS + 1, v.state, v.present ? 1 : 0,
-                     (unsigned long)(m.active ? m.id : 0)));
+    std::string line = fmt("LANE n=%d unit=%d state=%s present=%d move=%lu", n,
+                           (n - 1) / UNIT_CHANNELS + 1, v.state, v.present ? 1 : 0,
+                           (unsigned long)(m.active ? m.id : 0));
+    float pos;
+    if (bus_.lanePos((n - 1) / UNIT_CHANNELS, (n - 1) % UNIT_CHANNELS + 1, pos))
+    {   // tenths, integer formatting (no float printf on every board)
+        long t = lround(pos * 10.f);
+        line += fmt(" pos=%s%ld.%ld", t < 0 ? "-" : "", labs(t) / 10, labs(t) % 10);
+    }
+    return event(line);
 }
 
 void Native::endMove(int n, const char* why) {
