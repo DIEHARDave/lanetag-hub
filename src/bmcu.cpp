@@ -229,11 +229,21 @@ void BmcuUnit::poll() {
     if (moved + STOP_EARLY_MM >= target_) {
         total_[moveCh_ - 1] += moved;
         stop(STATE_READY);
+    } else if (now - lastProgress_ > ARRIVE_MS && !seek_) {
+        // No progress seen in the plain feed: its counter may just stand
+        // still. Go on in "before use": it feeds until the outlet feels
+        // pressure, and its counter moves. Held from here (a stop is then
+        // "stop in use").
+        seek_ = true;
+        heldCh_ = assistCh_ = moveCh_;
+        assist_ = A_LOAD;
+        send(bmcu::ST_PREPULL, bmcu::MO_BEFORE_USE, uint8_t(moveCh_ - 1));
+        lastProgress_ = now;
     } else if (now - lastProgress_ > ARRIVE_MS) {
-        // The BMCU stops feeding when its outlet feels pressure: the strand
-        // met something (the extruder's gears, on a load). Not a stall: the
-        // move is over, and the channel holds the strand into the gears
-        // and pushes as the extruder pulls it on (the load assist).
+        // No progress in "before use" either: the outlet feels pressure, the
+        // strand met something (the extruder's gears, on a load). Not a
+        // stall: the move is over, and the channel holds the strand into
+        // the gears and pushes as the extruder pulls it on (load assist).
         total_[moveCh_ - 1] += moved;
         arrive();
     }
@@ -241,6 +251,7 @@ void BmcuUnit::poll() {
 
 void BmcuUnit::arrive() {
     move_ = IDLE;
+    seek_ = false;
     state_ = STATE_READY;
     heldCh_ = assistCh_ = moveCh_;
     assist_ = A_LOAD;
@@ -263,6 +274,7 @@ void BmcuUnit::assist(bool on) {
 
 void BmcuUnit::startMove(Move m, int ch, float mm) {
     move_ = m;
+    seek_ = false;
     moveCh_ = ch;
     target_ = mm;
     startM_ = lastM_;
@@ -301,6 +313,7 @@ bool BmcuUnit::stopConfirmed() {
 void BmcuUnit::stop(int state) {
     bool ok = stopConfirmed();
     move_ = IDLE;
+    seek_ = false;
     state_ = ok ? state : STATE_FAULT;
 }
 

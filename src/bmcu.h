@@ -106,6 +106,10 @@ public:
     static constexpr float STOP_EARLY_MM = 0;   // run-on after stop (bench)
     // A feed with no progress this long has met something (the BMCU stops
     // feeding on its outlet's pressure, e.g. at the extruder's gears).
+    // The BMCU370C's distance counter stands still in a plain feed (seen
+    // on the T1): no progress there only means "go on in before use",
+    // which feeds until the outlet feels pressure and counts as it goes.
+    // No progress in before use either: arrived.
     static constexpr uint32_t ARRIVE_MS = 1500;
 
     bool online() const { return online_; }
@@ -160,6 +164,7 @@ private:
     int state_ = 5;             // FFS_state as an IFS reports it
     uint8_t stall_ = 0;
     Move move_ = IDLE;
+    bool seek_ = false;         // a feed going on in "before use"
     bool pullStopSent_ = false;
     float pulledMm_ = 0;        // earlier pull-back cycles of this unload
     int misses_ = 0;

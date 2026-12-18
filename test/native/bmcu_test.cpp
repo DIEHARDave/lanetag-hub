@@ -7,6 +7,7 @@
 // cut short.
 #include <cmath>
 #include <cstdio>
+#include <algorithm>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -45,6 +46,8 @@ struct FakeBmcu : BambuLink {
     float wall = 1e9f;                  // meters: a feed stops here (the gears)
     float extruder = 0;                 // mm/s the extruder pulls the strand
     bool gripped = false;               // the gears have bitten the strand
+    bool frozenFeed = false;            // BMCU370C: the counter stands still in a feed
+    float shown[4] = {};                // the counter as replies show it
     int beforeAsks = 0;
     uint8_t seq = 0;
     int heartbeats = 0, versionAsks = 0, motionAsks = 0, pullAsks = 0;
@@ -71,6 +74,12 @@ struct FakeBmcu : BambuLink {
                     float d = extruder * 0.010f / 1000.f;
                     meters[c] += d;
                     wall += d;
+                    continue;
+                }
+                if (motion[c] == BEFORE && !gripped && (present >> c & 1)
+                        && meters[c] < wall) {
+                    // "before use" with nothing pressing: it feeds to the wall
+                    meters[c] = std::min(wall, meters[c] + speed * 0.010f / 1000.f);
                     continue;
                 }
                 if (motion[c] != FEED && motion[c] != PULL) continue;
@@ -105,7 +114,10 @@ struct FakeBmcu : BambuLink {
             if (motion[c] != IDLE) blk = uint8_t(c);
         p.data[14] = use;
         p.data[15] = blk;
-        if (blk < 4) memcpy(&p.data[16], &meters[blk], 4);
+        if (blk < 4) {
+            if (!(frozenFeed && motion[blk] == FEED)) shown[blk] = meters[blk];
+            memcpy(&p.data[16], &shown[blk], 4);
+        }
         return p;
     }
 
@@ -354,7 +366,7 @@ void testArriveAndAssist() {
     ask(u, "F13");
     f.wall = f.meters[0] + 0.200f;              // gears 200 mm on
     ask(u, "F10 C1 L1600");
-    run(f, u, 9000);
+    run(f, u, 12000);
     std::string st = ask(u, "F13");
     check(ffsState(st) == 5, "a feed that met the gears ends ready, not faulted", st);
     check(st.find("stall_state: 0") != std::string::npos, "no stall bit", st);
@@ -521,6 +533,40 @@ void testMissedReplies() {
     check(f.motion[0] == FakeBmcu::IDLE, "the motor it kept running is stopped");
 }
 
+// BMCU370C: the counter stands still in a plain feed. The hub goes on in
+// "before use", which feeds (and counts) until the gears: arrival there,
+// not at the start of the feed (T1: the hub "arrived" 1.5 s into every
+// feed and the BMCU fed on by itself).
+void testFrozenFeedCounter() {
+    FakeBmcu f;
+    f.frozenFeed = true;
+    BmcuUnit u(f, 0);
+    run(f, u, 300);
+    f.wall = f.meters[0] + 0.300f;              // gears 300 mm on
+    ask(u, "F10 C1 L1600");
+    run(f, u, 3000);
+    check(ffsState(ask(u, "F13")) != 5, "still loading after 3 s (counter frozen)",
+          ask(u, "F13"));
+    check(f.motion[0] == FakeBmcu::BEFORE, "going on in before use");
+    run(f, u, 15000);
+    check(ffsState(ask(u, "F13")) == 5 && u.assistLoading(), "arrived at the gears",
+          ask(u, "F13"));
+    check(f.meters[0] >= f.wall - 0.001f, "the strand is at the gears");
+    // a stop while going on in before use: stop in use, no fault
+    FakeBmcu g;
+    g.frozenFeed = true;
+    BmcuUnit v(g, 0);
+    run(g, v, 300);
+    g.wall = g.meters[0] + 5.f;
+    ask(v, "F10 C1 L1600");
+    run(g, v, 3000);
+    check(ask(v, "F112") == "F112 ok. yes.", "stop during before-use feed");
+    check(g.motion[0] == FakeBmcu::HOLD, "stopped: stop in use");
+    float at = g.meters[0];
+    run(g, v, 2000);
+    check(g.meters[0] == at, "and it stays stopped");
+}
+
 // The hub restarts while the BMCU still has a channel "in use" (held after a
 // load, or assisting): a stop puts it in "stop in use" and is no fault; a
 // feed afterwards works.
@@ -551,6 +597,7 @@ void testStopAfterHubReset() {
 }
 
 int main() {
+    testFrozenFeedCounter();
     testStopAfterHubReset();
     testPackets();
     testRoleAndHeartbeat();
