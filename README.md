@@ -74,6 +74,15 @@ Host support:
   installer that finds the hub on USB. Run on Zmod or Kiln OS, it sets up
   their own plugin instead.
 
+**USB name.** The RP2040-Zero, XIAO RP2350, XIAO SAMD21 and ESP32-S3
+builds report the USB product **LaneTag Hub**, so the installer finds the
+hub without sending anything to other USB devices, and LaneTag for Klipper
+never takes it for a tag reader. The ESP32-C3's USB name can't be changed:
+give its port to the installer (`tools/find_hub.py /dev/ttyACM0`) or write
+it in `serial:` yourself. The S3 build runs its USB port through TinyUSB
+for this: a board that shows no port is flashed with BOOT held while
+plugging it in.
+
 ## Build
 
 [PlatformIO](https://platformio.org/):
