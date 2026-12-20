@@ -5,6 +5,10 @@
 
 # LaneTag Hub (lanetag-hub)
 
+> **Parts:** the printers, boards, readers and other gear that go with this project are listed at [projects.die-hard.net/gear](https://projects.die-hard.net/gear) (Amazon affiliate links).
+
+> **Part of the LaneTag family:** see how the readers, plugins, hub and OrcaSlicer plugin work together at [projects.die-hard.net/lanetag](https://projects.die-hard.net/lanetag).
+
 One board for filament accessories on any Klipper printer. Runs on
 RP2040, RP2350, SAMD21 and ESP32 boards.
 
