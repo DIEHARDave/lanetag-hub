@@ -30,9 +30,12 @@ RP2040, RP2350, SAMD21 and ESP32 boards.
   stops); not yet behind a printer. BMCU-Klipper firmware later. See
   [docs/bmcu.md](docs/bmcu.md).
 
-> **Status: early development.** The multiplexer core passes its native
-> tests and runs end to end against simulated IFS units. It has **not**
-> been run on a board with real IFS units yet.
+> **Status: early release.** The multiplexer core passes its native tests
+> and runs end to end against simulated IFS units. On hardware it has been
+> tried on a FLSun T1 with a hub on USB and two IFS units (8 lanes in AFC
+> and HelixScreen, with
+> [LaneTag Hub for Klipper](https://github.com/DIEHARDave/lanetag-hub-klipper)).
+> No print through it yet.
 
 Part of the LaneTag family:
 [LaneTag Station Wi-Fi](https://github.com/DIEHARDave/LaneTag) (Wi-Fi NFC reader),
