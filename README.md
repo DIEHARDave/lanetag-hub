@@ -92,6 +92,7 @@ plugging it in.
 
 ## Build
 
+Each [release](https://github.com/DIEHARDave/lanetag-hub/releases) has ready-built firmware files for the RP2040-Zero, XIAO RP2350, XIAO SAMD21, ESP32-C3 and ESP32-S3, with checksums; its notes say what was tested. To build it yourself, with your own settings, use
 [PlatformIO](https://platformio.org/):
 
 ```sh
